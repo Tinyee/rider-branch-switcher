@@ -240,6 +240,13 @@ expose platform-neutral cancellation and progress checkpoints that `platform`
 adapts to an IntelliJ `ProgressIndicator`. A cancelled read surfaces as
 `OperationCancelledException` at the git read boundary; a timeout is termination
 but not a user cancel, so it stays a git failure.
+For writes, termination (cancellation, interruption, timeout, or output capture
+failure) is classified as an indeterminate mutation: Git may already have changed
+the repository. Checkout and pull terminations stop the pipeline as failed or
+cancelled instead of degrading to `PARTIAL`; `SwitchExecutor` therefore leaves WIP
+stashed for `SwitchRecoveryExecutor` rather than restoring it onto a possibly
+partially updated tree. Ordinary non-zero Git failures remain `PARTIAL` and keep
+their existing continuation semantics.
 
 `SwitchRecoveryExecutor` first builds an immutable `SwitchRecoveryPlan` listing
 repository targets, stash actions, and retained initialized worktrees. The plan
@@ -318,6 +325,11 @@ the repository paths that remain pending, so an interrupted rollback retries
 only those paths instead of skipping cleanup or repeating branch deletion for
 repositories already restored. The controller owns only the
 project write lease, VCS refresh, and notification presentation.
+Terminated branch creation is recorded as `ROLLBACK_REQUIRED`, stops further
+branch writes, and enters the rollback plan even though the command did not
+return success. Rollback verifies both the restored branch and checkpoint SHA
+after checkout, and verifies the derived branch is gone after deletion; any
+failed postcondition keeps the path pending and preserves the derived branch.
 
 ## Preset UI Responsibilities
 
@@ -440,6 +452,13 @@ repository. Preflight adds one refs query and, on the first query for a
 repository, one remote-name query. Its failures remain fail-closed. Switch
 steps, checkpoints, and recovery deliberately keep fresh reads adjacent to
 mutation rather than consuming these display-oriented snapshots.
+
+Atomic HEAD reads are authoritative when the implementation returns
+`HeadAndBranch`; a null branch means detached HEAD and never triggers a second
+`currentBranch` read, so the SHA and branch cannot be paired across a concurrent
+checkout. `SubmoduleRegistry` owns the session path→URL map and invalidates or
+re-queries it after a branch change, explicit reload, or the global submodule
+refresh; superseded resolutions are discarded by generation.
 
 ## Diagnostic Logging
 

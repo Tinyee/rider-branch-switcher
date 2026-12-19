@@ -267,6 +267,21 @@ class SwitchExecutor @JvmOverloads constructor(
                         executionStatus = SwitchExecutionStatus.PARTIAL
                     }
                 }
+                is StepResult.Indeterminate -> {
+                    stepResult.issues.forEach { issue ->
+                        log.warn("${issue.repositoryPath ?: step.name}: ${issue.code}")
+                    }
+                    issues += stepResult.issues
+                    if (stepResult.cancelled) {
+                        git.cancel()
+                        log.info("[cancelled] during indeterminate write in step: ${step.name}")
+                        executionStatus = SwitchExecutionStatus.CANCELLED
+                    } else {
+                        log.warn("[failed] ${step.name} terminated during a write; rollback required")
+                        executionStatus = SwitchExecutionStatus.FAILED
+                    }
+                    break
+                }
                 is StepResult.Success -> { /* continue */ }
             }
         }

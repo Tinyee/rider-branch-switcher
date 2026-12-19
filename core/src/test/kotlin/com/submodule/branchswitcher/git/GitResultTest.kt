@@ -39,6 +39,31 @@ class GitResultTest {
     }
 
     @Test
+    fun `indeterminate write classification includes every interrupted process outcome`() {
+        val indeterminate = setOf(
+            GitFailureKind.CANCELLED,
+            GitFailureKind.INTERRUPTED,
+            GitFailureKind.TIMEOUT,
+            GitFailureKind.OUTPUT_LIMIT,
+            GitFailureKind.OUTPUT_CAPTURE,
+        )
+        indeterminate.forEach { kind ->
+            assertTrue("$kind may have changed the repository before termination", kind.isIndeterminateWrite)
+        }
+        listOf(
+            GitFailureKind.PROCESS_CAPACITY,
+            GitFailureKind.START_FAILED,
+            GitFailureKind.GIT_FAILED,
+            GitFailureKind.NONE,
+        ).forEach { kind ->
+            assertFalse("$kind is either proven pre-start or a completed Git failure", kind.isIndeterminateWrite)
+        }
+        assertTrue(GitFailureKind.CANCELLED.isUserCancellation)
+        assertTrue(GitFailureKind.INTERRUPTED.isUserCancellation)
+        assertFalse(GitFailureKind.TIMEOUT.isUserCancellation)
+    }
+
+    @Test
     fun `diagnostic bounds multi-line stderr`() {
         val result = GitResult("git checkout dev", 1, "", "first\nsecond\nthird")
 

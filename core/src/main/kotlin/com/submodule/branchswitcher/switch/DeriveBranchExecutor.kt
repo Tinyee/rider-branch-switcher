@@ -1,12 +1,15 @@
 package com.submodule.branchswitcher.switch
 
 import com.submodule.branchswitcher.git.DeriveGitClient
+import com.submodule.branchswitcher.git.GitResult
 import com.submodule.branchswitcher.git.IndexLockBlockedException
+import com.submodule.branchswitcher.git.isIndeterminateWrite
 import com.submodule.branchswitcher.git.resolveHeadAndBranch
 import com.submodule.branchswitcher.log.AppLogger
 import com.submodule.branchswitcher.log.logFailure
 import com.submodule.branchswitcher.model.Preset
 import com.submodule.branchswitcher.model.RepoTarget
+import java.io.File
 import java.nio.file.Path
 
 /**
@@ -309,14 +312,9 @@ class DeriveBranchExecutor(
                     outcomes += DeriveRepositoryOutcome(target.path, DeriveRepositoryStatus.SUCCEEDED)
                     log.activity("[derive] $repositoryLabel: created branch $branchName")
                 } else {
-                    val diagnostic = checkoutResult.diagnostic()
-                    outcomes += target.outcome(
-                        DeriveRepositoryStatus.FAILED,
-                        OperationIssueCode.BRANCH_CREATE_FAILED,
-                        diagnostic,
-                        OperationStage.DERIVE,
-                    )
-                    log.warn("[derive] $repositoryLabel: FAILED - $diagnostic")
+                    val failure = branchCreationFailure(target, repositoryLabel, checkoutResult)
+                    outcomes += failure
+                    if (failure.status == DeriveRepositoryStatus.ROLLBACK_REQUIRED) break
                 }
             } catch (e: IndexLockBlockedException) {
                 // A lock appearing between the pre-probe and the write surfaces from the
@@ -348,6 +346,35 @@ class DeriveBranchExecutor(
         )
     }
 
+    private fun branchCreationFailure(
+        target: RepoTarget,
+        repositoryLabel: String,
+        checkoutResult: GitResult,
+    ): DeriveRepositoryOutcome {
+        val diagnostic = checkoutResult.diagnostic()
+        if (checkoutResult.failureKind.isIndeterminateWrite) {
+            // Termination does not prove that branch creation did not happen. Keep the path
+            // in the rollback plan and let rollback prove the original HEAD or stay pending.
+            log.warn(
+                "[derive] $repositoryLabel: branch creation terminated (${checkoutResult.failureKind}) - " +
+                    "recording it for rollback verification",
+            )
+            return target.outcome(
+                DeriveRepositoryStatus.ROLLBACK_REQUIRED,
+                OperationIssueCode.BRANCH_CREATE_FAILED,
+                "$diagnostic; branch creation outcome requires rollback verification",
+                OperationStage.DERIVE,
+            )
+        }
+        log.warn("[derive] $repositoryLabel: FAILED - $diagnostic")
+        return target.outcome(
+            DeriveRepositoryStatus.FAILED,
+            OperationIssueCode.BRANCH_CREATE_FAILED,
+            diagnostic,
+            OperationStage.DERIVE,
+        )
+    }
+
     /**
      * Rolls back succeeded repos: checkout original branch -> safe-delete derived branch.
      * Must be called in a non-cancelled operation for Git commands to execute.
@@ -356,11 +383,11 @@ class DeriveBranchExecutor(
     fun rollbackSucceeded(
         deriveResult: DeriveResult,
         branchName: String,
-        selectedPaths: Collection<String> = deriveResult.succeeded,
+        selectedPaths: Collection<String> = deriveResult.rollbackPaths,
     ): DeriveRollbackResult {
         val pendingPaths = mutableListOf<String>()
-        val succeededPaths = deriveResult.succeeded.toHashSet()
-        val paths = selectedPaths.filterTo(mutableListOf()) { it in succeededPaths }
+        val rollbackPaths = deriveResult.rollbackPaths.toHashSet()
+        val paths = selectedPaths.filterTo(mutableListOf()) { it in rollbackPaths }
 
         for ((index, path) in paths.withIndex()) {
             if (isCancelled()) {
@@ -402,30 +429,13 @@ class DeriveBranchExecutor(
                         pendingPaths.add(path)
                         continue
                     }
-                    log.activity("[derive] $repositoryLabel: rolled back to $restoreTarget")
-
-                    val deleteLock = git.indexLockFile(repositoryDirectory)
-                    if (deleteLock != null) {
-                        log.warn(
-                            "[derive rollback] $repositoryLabel: cannot delete branch $branchName - " +
-                                "stale index.lock at $deleteLock; delete it and retry",
-                        )
+                    if (!checkpointRestored(git, repositoryDirectory, checkpointEntry, repositoryLabel, branchName)) {
                         pendingPaths.add(path)
                         continue
                     }
-                    val deleteResult = git.deleteBranch(repositoryDirectory, branchName)
-                    if (deleteResult.ok) {
-                        log.activity("[derive] $repositoryLabel: deleted branch $branchName")
-                    } else if (!git.localBranchExists(repositoryDirectory, branchName)) {
-                        // The branch is already gone (a cancelled delete completed after all):
-                        // treat it as rolled back instead of deferring the path forever — a
-                        // retry would only fail again with "branch not found".
-                        log.activity("[derive] $repositoryLabel: branch $branchName already gone")
-                    } else {
-                        log.warn(
-                            "[derive] $repositoryLabel: could not delete branch $branchName - " +
-                                deleteResult.diagnostic(),
-                        )
+                    log.activity("[derive] $repositoryLabel: rolled back to $restoreTarget")
+
+                    if (!deleteDerivedBranch(git, repositoryDirectory, branchName, repositoryLabel)) {
                         pendingPaths.add(path)
                     }
                 } else {
@@ -443,6 +453,63 @@ class DeriveBranchExecutor(
         }
 
         return DeriveRollbackResult(pendingPaths.distinct())
+    }
+
+    private fun checkpointRestored(
+        git: DeriveGitClient,
+        repositoryDirectory: File,
+        checkpointEntry: DeriveCheckpointEntry,
+        repositoryLabel: String,
+        branchName: String,
+    ): Boolean {
+        val restored = git.resolveHeadAndBranch(repositoryDirectory)
+        if (restored != null && restored.sha == checkpointEntry.sha && restored.branch == checkpointEntry.branch) {
+            return true
+        }
+        log.warn(
+            "[derive rollback] $repositoryLabel postcondition failed: " +
+                "expected=${checkpointEntry.branch ?: "(detached)"}@${checkpointEntry.sha}, " +
+                "actual=${restored?.branch ?: "(detached)"}@${restored?.sha ?: "unavailable"}; " +
+                "derived branch $branchName retained for retry",
+        )
+        return false
+    }
+
+    private fun deleteDerivedBranch(
+        git: DeriveGitClient,
+        repositoryDirectory: File,
+        branchName: String,
+        repositoryLabel: String,
+    ): Boolean {
+        val deleteLock = git.indexLockFile(repositoryDirectory)
+        if (deleteLock != null) {
+            log.warn(
+                "[derive rollback] $repositoryLabel: cannot delete branch $branchName - " +
+                    "stale index.lock at $deleteLock; delete it and retry",
+            )
+            return false
+        }
+        val deleteResult = git.deleteBranch(repositoryDirectory, branchName)
+        if (git.localBranchExists(repositoryDirectory, branchName)) {
+            log.warn(
+                if (deleteResult.ok) {
+                    "[derive rollback] $repositoryLabel: branch $branchName still exists after delete; " +
+                        "keeping the path pending"
+                } else {
+                    "[derive] $repositoryLabel: could not delete branch $branchName - " +
+                        deleteResult.diagnostic()
+                },
+            )
+            return false
+        }
+        if (deleteResult.ok) {
+            log.activity("[derive] $repositoryLabel: deleted branch $branchName")
+        } else {
+            // Already gone: a cancelled delete may have completed after all. Treat it as
+            // rolled back instead of deferring forever on "branch not found".
+            log.activity("[derive] $repositoryLabel: branch $branchName already gone")
+        }
+        return true
     }
 
     private fun isCancelled(): Boolean = operationControl?.isCanceled == true

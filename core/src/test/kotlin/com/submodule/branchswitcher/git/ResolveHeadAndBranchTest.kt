@@ -65,6 +65,57 @@ class ResolveHeadAndBranchTest {
     }
 
     @Test
+    fun `detached head atomic result is authoritative and does not re-read the branch`() {
+        var revParseCalls = 0
+        var currentBranchCalls = 0
+        val git = object : GitRepositoryQuery {
+            override fun headAndBranch(workDir: File): HeadAndBranch =
+                HeadAndBranch("abc123", null)
+
+            override fun currentBranch(workDir: File): String? {
+                currentBranchCalls++
+                return "attached-later"
+            }
+
+            override fun revParseHead(workDir: File): String {
+                revParseCalls++
+                return "abc123"
+            }
+
+            override fun localBranchExists(workDir: File, branch: String): Boolean = false
+            override fun remoteBranchExists(workDir: File, branch: String): Boolean = false
+        }
+
+        val resolved = git.resolveHeadAndBranch(File("."))
+
+        assertEquals(HeadAndBranch("abc123", null), resolved)
+        assertEquals("detached HEAD must not trigger a second branch query", 0, currentBranchCalls)
+        assertEquals("the atomic SHA is already available", 0, revParseCalls)
+    }
+
+    @Test
+    fun `unborn atomic head stays authoritative and does not fall back`() {
+        var revParseCalls = 0
+        val git = object : GitRepositoryQuery {
+            override fun headAndBranch(workDir: File): HeadAndBranch =
+                HeadAndBranch(null, "main")
+
+            override fun currentBranch(workDir: File): String = "main"
+
+            override fun revParseHead(workDir: File): String {
+                revParseCalls++
+                return "unexpected"
+            }
+
+            override fun localBranchExists(workDir: File, branch: String): Boolean = false
+            override fun remoteBranchExists(workDir: File, branch: String): Boolean = false
+        }
+
+        assertNull(git.resolveHeadAndBranch(File(".")))
+        assertEquals(0, revParseCalls)
+    }
+
+    @Test
     fun `returns null without reading the branch when the repository has no head`() {
         var currentBranchCalls = 0
         val git = object : GitRepositoryQuery {

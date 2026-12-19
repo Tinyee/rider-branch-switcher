@@ -75,6 +75,33 @@ class DeriveBranchRunnerTest {
     }
 
     @Test
+    fun `terminated branch creation is rolled back in the same operation`() = runBlocking {
+        val root = Files.createTempDirectory("derive-runner-timeout")
+        val git = RecordingDeriveGit(timeoutNewBranch = true)
+        val runner = DeriveBranchRunner(
+            projectRoot = root,
+            operations = TestGitOperationRunner(git, TestOperationCompletion.COMPLETE),
+        )
+        val logs = mutableListOf<String>()
+
+        val result = runner.execute(
+            title = "Deriving",
+            rollbackTitle = "Rolling back",
+            preset = Preset("main", "main"),
+            branchName = "feature",
+            log = createStringAppender(logs::add),
+        )
+
+        assertTrue("a timeout is a failure, not a user cancellation", !result.cancelled)
+        assertEquals(DeriveRollbackOutcome.PendingPaths(emptyList()), result.rollback)
+        assertEquals("rollback must run in the still-usable operation session", 1, git.openCount)
+        assertEquals("main", git.currentBranch)
+        assertEquals(1, git.deleteCount)
+        assertTrue("the uncertain outcome must be reported as failed", result.execution?.failedOutcomes?.isNotEmpty() == true)
+        assertTrue(logs.any { it.contains("created or indeterminate") })
+    }
+
+    @Test
     fun `cancellation during rollback retries only pending paths in a fresh operation`() = runBlocking {
         val root = Files.createTempDirectory("derive-runner-rollback-cancel")
         Files.createDirectory(root.resolve("submodule"))
@@ -206,6 +233,7 @@ class DeriveBranchRunnerTest {
 
     private class RecordingDeriveGit(
         private val failNewBranchDirectoryName: String? = null,
+        private val timeoutNewBranch: Boolean = false,
         private val cancelFirstRollbackCheckout: Boolean = false,
         private val failAllRollbackCheckouts: Boolean = false,
         private val failOpenOnCall: Int = -1,
@@ -255,6 +283,12 @@ class DeriveBranchRunnerTest {
         override fun cancel() = Unit
 
         override fun checkoutNewBranch(workDir: File, branch: String): GitResult {
+            if (timeoutNewBranch) {
+                // Simulate the termination landing after Git created and checked out the branch.
+                currentBranch = branch
+                branchesByPath[workDir.canonicalPath] = branch
+                return GitResult("checkout -b", -1, "", "timeout after 60s")
+            }
             if (workDir.name == failNewBranchDirectoryName) return GitResult("checkout -b", 1, "", "failed")
             currentBranch = branch
             branchesByPath[workDir.canonicalPath] = branch

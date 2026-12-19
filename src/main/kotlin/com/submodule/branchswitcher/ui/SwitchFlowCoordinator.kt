@@ -244,7 +244,9 @@ internal class SwitchFlowCoordinator(
                             preset = preset,
                             runResult = runResult,
                             onSuccess = onSuccess,
-                            onRollback = { execution -> rollbackSwitch(root, execution, log, operationContext) },
+                            onRollback = { execution ->
+                                rollbackSwitch(root, execution, log, operationContext, onSuccess)
+                            },
                             operationId = operationContext.id,
                         )
                     }
@@ -282,6 +284,7 @@ internal class SwitchFlowCoordinator(
         execution: SwitchExecutionResult,
         log: AppLogger,
         operationContext: OperationContext,
+        onRollbackComplete: (() -> Unit)? = null,
     ) {
         val recoveryLog = log.withContext(operationContext.inPhase("recovery"))
         val job = writeOperations.launch(
@@ -301,6 +304,9 @@ internal class SwitchFlowCoordinator(
                         recoveryIssues = recoveryOutcome?.issues.orEmpty(),
                         operationId = operationContext.id,
                     )
+                    // Rollback may have restored a different .gitmodules graph and branch,
+                    // so run the same branch-changed refresh as a successful switch.
+                    onRollbackComplete?.invoke()
                 }
             },
         ) {

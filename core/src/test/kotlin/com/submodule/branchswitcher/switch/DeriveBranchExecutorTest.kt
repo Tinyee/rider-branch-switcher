@@ -255,6 +255,59 @@ class DeriveBranchExecutorTest {
     }
 
     @Test
+    fun `terminated branch creation is retained for rollback instead of being treated as no side effect`() {
+        val git = FakeDeriveGit().apply {
+            checkoutResult = GitResult("checkout -b", -1, "", "timeout after 60s")
+        }
+        val executor = executor(git)
+
+        val result = executor.execute(Preset("test", "dev", emptyMap()), "feature-x")
+
+        val outcome = result.outcomes.single()
+        assertEquals(DeriveRepositoryStatus.ROLLBACK_REQUIRED, outcome.status)
+        assertEquals(OperationIssueCode.BRANCH_CREATE_FAILED, outcome.issue?.code)
+        assertEquals(listOf("."), result.rollbackPaths)
+        assertEquals(listOf("."), result.failedOutcomes.map { it.repositoryPath })
+        assertTrue("a termination is not a clean successful derive", !result.allOk)
+        assertTrue("a clean success list must not hide an indeterminate write", result.succeeded.isEmpty())
+    }
+
+    @Test
+    fun `terminated branch creation stops before writing later repositories`() {
+        val root = java.nio.file.Files.createTempDirectory("test-derive-stop")
+        java.nio.file.Files.createDirectory(root.resolve("SubA"))
+        java.nio.file.Files.createDirectory(root.resolve("SubB"))
+        val git = object : FakeDeriveGit() {
+            override fun repositoryIdentity(workDir: File): RepositoryIdentity? =
+                if (workDir.canonicalFile == root.toFile().canonicalFile) {
+                    RepositoryIdentity(File(root.toFile(), ".git").canonicalPath, null)
+                } else {
+                    RepositoryIdentity(
+                        File(root.toFile(), ".git/modules/${workDir.name}").canonicalPath,
+                        root.toFile().canonicalPath,
+                    )
+                }
+        }.apply {
+            registrations = listOf(
+                SubmoduleRegistration("SubA", "SubA", ".", null),
+                SubmoduleRegistration("SubB", "SubB", ".", null),
+            )
+            checkoutResult = GitResult("checkout -b", -1, "", "interrupted")
+        }
+        val executor = DeriveBranchExecutor(root, createStringAppender {}, git)
+
+        val result = executor.execute(
+            Preset("test", "dev", mapOf("SubA" to "dev", "SubB" to "dev")),
+            "feature-x",
+        )
+
+        assertEquals("branch creation must stop at the first terminated repository", 1, git.checkoutCalls)
+        assertEquals(listOf("."), result.rollbackPaths)
+        assertTrue("SubA is registered but never reached, so it has no outcome", result.outcomes.none { it.repositoryPath == "SubA" })
+        assertTrue(java.nio.file.Files.isDirectory(root.resolve("SubA")))
+    }
+
+    @Test
     fun `derive with requireClean false skips the dirty gate`() {
         val git = FakeDeriveGit().apply { dirty = true }
         val executor = executor(git, requireClean = false)
@@ -351,7 +404,7 @@ class DeriveBranchExecutorTest {
         val executor = DeriveBranchExecutor(projectRoot, createStringAppender { log += it }, git)
         val deriveResult = DeriveResult(
             outcomes = listOf(DeriveRepositoryOutcome("SubA", DeriveRepositoryStatus.SUCCEEDED, null)),
-            checkpoint = mapOf("SubA" to DeriveCheckpointEntry("base-sha", "dev")),
+            checkpoint = mapOf("SubA" to DeriveCheckpointEntry("abc123", "dev")),
         )
 
         val rollback = executor.rollbackSucceeded(deriveResult, "feature-x")
@@ -440,7 +493,7 @@ class DeriveBranchExecutorTest {
         checkpointId: String? = null,
     ): DeriveResult = DeriveResult(
         outcomes = listOf(DeriveRepositoryOutcome(".", DeriveRepositoryStatus.SUCCEEDED, null)),
-        checkpoint = mapOf("." to DeriveCheckpointEntry("base-sha", "dev", checkpointId)),
+        checkpoint = mapOf("." to DeriveCheckpointEntry("abc123", "dev", checkpointId)),
     )
 
     @Test
@@ -497,6 +550,48 @@ class DeriveBranchExecutorTest {
     }
 
     @Test
+    fun `rollback defers a path when the restored head no longer matches the checkpoint sha`() {
+        val git = FakeDeriveGit().apply {
+            onMain = "dev"
+            headSha = "moved-by-external-process"
+        }
+        val logs = mutableListOf<String>()
+        val executor = DeriveBranchExecutor(projectRoot, createStringAppender(logs::add), git)
+
+        val rollback = executor.rollbackSucceeded(rollbackFixture(), "feature-x")
+
+        assertEquals(listOf("."), rollback.pendingPaths)
+        assertEquals(1, git.checkoutExistingCalls)
+        assertEquals("an unverified head must keep the derived branch for retry", 0, git.deleteCalls)
+        assertTrue(logs.any { it.contains("postcondition failed") })
+    }
+
+    @Test
+    fun `rollback defers a path when a different branch is checked out after restore`() {
+        val git = FakeDeriveGit().apply { onMain = "other-branch" }
+        val executor = executor(git)
+
+        val rollback = executor.rollbackSucceeded(rollbackFixture(), "feature-x")
+
+        assertEquals(listOf("."), rollback.pendingPaths)
+        assertEquals(0, git.deleteCalls)
+    }
+
+    @Test
+    fun `rollback defers a path whose derived branch survives a successful delete result`() {
+        val git = FakeDeriveGit().apply {
+            branchExists = true
+            deleteResult = GitResult("branch", 0, "", "")
+        }
+        val executor = executor(git)
+
+        val rollback = executor.rollbackSucceeded(rollbackFixture(), "feature-x")
+
+        assertEquals(listOf("."), rollback.pendingPaths)
+        assertEquals(1, git.deleteCalls)
+    }
+
+    @Test
     fun `rollback defers a path when the repository identity changed`() {
         val git = FakeDeriveGit().apply {
             submoduleIdentity = RepositoryIdentity(gitDirectory = "/other/.git", superprojectRoot = null)
@@ -536,7 +631,7 @@ class DeriveBranchExecutorTest {
                 DeriveRepositoryOutcome("SubB", DeriveRepositoryStatus.FAILED, null),
             ),
             checkpoint = mapOf(
-                "." to DeriveCheckpointEntry("base-sha", "dev"),
+                "." to DeriveCheckpointEntry("abc123", "dev"),
                 "SubB" to DeriveCheckpointEntry("sha-b", "dev"),
             ),
         )

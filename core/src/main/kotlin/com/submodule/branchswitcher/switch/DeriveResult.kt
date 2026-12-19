@@ -15,6 +15,11 @@ enum class DeriveRepositoryStatus {
     BRANCH_MISMATCH,
     PREFLIGHT_FAILED,
     CHECKPOINT_FAILED,
+    /**
+     * Branch creation was terminated after Git started, so it may have created the branch
+     * or moved HEAD. The path must be reconciled by rollback before it can be reported clean.
+     */
+    ROLLBACK_REQUIRED,
     FAILED,
 }
 
@@ -38,6 +43,9 @@ data class DeriveResult(
     val cancelled: Boolean = false,
 ) {
     val succeeded: List<String> get() = pathsWith(DeriveRepositoryStatus.SUCCEEDED)
+    /** Every repository whose branch creation succeeded or may have taken effect. */
+    val rollbackPaths: List<String>
+        get() = succeeded + pathsWith(DeriveRepositoryStatus.ROLLBACK_REQUIRED)
     val branchExists: List<String> get() = pathsWith(DeriveRepositoryStatus.BRANCH_EXISTS)
     val skipped: List<String> get() = pathsWith(DeriveRepositoryStatus.SKIPPED)
     val dirty: List<String> get() = pathsWith(DeriveRepositoryStatus.DIRTY)
@@ -45,7 +53,10 @@ data class DeriveResult(
     val preflightError: List<String> get() = pathsWith(DeriveRepositoryStatus.PREFLIGHT_FAILED)
     val checkpointFailed: List<String> get() = pathsWith(DeriveRepositoryStatus.CHECKPOINT_FAILED)
     val failedOutcomes: List<DeriveRepositoryOutcome>
-        get() = outcomes.filter { it.status == DeriveRepositoryStatus.FAILED }
+        get() = outcomes.filter {
+            it.status == DeriveRepositoryStatus.FAILED ||
+                it.status == DeriveRepositoryStatus.ROLLBACK_REQUIRED
+        }
     val issues: List<OperationIssue> get() = outcomes.mapNotNull(DeriveRepositoryOutcome::issue)
 
     val allOk: Boolean get() = !cancelled && succeeded.isNotEmpty() && failedOutcomes.isEmpty()

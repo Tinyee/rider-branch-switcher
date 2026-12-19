@@ -36,6 +36,8 @@ internal class PresetListManager(
     private val onSwitch: (Preset) -> Unit,
     private val onDerive: (Path, Preset, String) -> Unit,
     private val onStateChanged: () -> Unit,
+    /** Called in addition to collection changes when a repository branch may have moved. */
+    private val onBranchChanged: () -> Unit,
     /** Claimed/released on the UI thread while the single-repository switch path runs a write. */
     private val onBusyChange: ((Boolean) -> Unit)? = null,
 ) : PresetCollectionHost {
@@ -65,7 +67,10 @@ internal class PresetListManager(
         log = log,
     )
 
-    fun reload() = actions.reload()
+    fun reload() {
+        submoduleRegistry.invalidate()
+        actions.reload()
+    }
     fun addPreset() = actions.addPreset()
     fun addPresetFromCurrent() = actions.addPresetFromCurrent()
     fun openConfig() = actions.openConfig()
@@ -115,6 +120,7 @@ internal class PresetListManager(
                     submoduleRefreshInFlightRef.set(false)
                     return@invokeLaterIfAlive
                 }
+                submoduleRegistry.updateUrls(registrations)
                 log.debug("refreshing remote branches for ${registrations.size} submodule(s)...")
                 branchLoads.refreshRemoteSubmodules(
                     root.toFile(),
@@ -157,6 +163,11 @@ internal class PresetListManager(
     fun dispose() {
         clearEditors()
         branchLoads.close()
+    }
+
+    /** Re-resolves `.gitmodules` after the main/submodule branches changed. */
+    fun refreshSubmoduleUrls(root: Path) {
+        submoduleRegistry.refresh(root)
     }
 
     /** Enables or disables every editor's switch/derive buttons while a mutation runs. */
@@ -241,7 +252,7 @@ internal class PresetListManager(
             val operationLog = log.withContext(outcome.operationId)
             refreshVcsTail(project, root, setOf(path), operationLog, project::invokeLaterIfAlive) {
                 resultPresenter.presentSingleSwitch(path, target, outcome.result, outcome.operationId, operationLog)
-                notifyStateChanged()
+                onBranchChanged()
             }
         }
         if (job == null) {

@@ -107,16 +107,18 @@ class DeriveBranchRunner(
             )
             val deriveResult = executor.execute(preset, branchName)
             val operationCancelled = indicator.isCanceled || deriveResult.cancelled
-            val partialFailure = !deriveResult.allOk && deriveResult.succeeded.isNotEmpty()
+            val partialFailure = !deriveResult.allOk && deriveResult.rollbackPaths.isNotEmpty()
             val rollbackAttempted = !operationCancelled && partialFailure
             val rollback = if (rollbackAttempted) {
-                operationLog.activity("[derive] rolling back ${deriveResult.succeeded.size} succeeded repo(s)...")
+                operationLog.activity(
+                    "[derive] rolling back ${deriveResult.rollbackPaths.size} created or indeterminate repo(s)...",
+                )
                 executor.rollbackSucceeded(deriveResult, branchName)
             } else {
-                if (operationCancelled && deriveResult.succeeded.isNotEmpty()) {
+                if (operationCancelled && deriveResult.rollbackPaths.isNotEmpty()) {
                     operationLog.warn(
                         "rollback deferred until the cancelled operation closes: " +
-                            "${deriveResult.succeeded.size} succeeded repo(s) left",
+                            "${deriveResult.rollbackPaths.size} created or indeterminate repo(s) left",
                     )
                 }
                 null
@@ -172,7 +174,7 @@ class DeriveBranchRunner(
         pendingPaths: List<String>? = null,
         rollbackTitle: String,
     ): DeriveRollbackOutcome {
-        val pathsToRestore = pendingPaths ?: execution?.succeeded.orEmpty()
+        val pathsToRestore = pendingPaths ?: execution?.rollbackPaths.orEmpty()
         if (execution == null || pathsToRestore.isEmpty()) {
             return DeriveRollbackOutcome.None
         }

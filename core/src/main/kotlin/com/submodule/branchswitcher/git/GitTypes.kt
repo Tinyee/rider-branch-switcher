@@ -69,6 +69,21 @@ enum class GitFailureKind {
 val GitFailureKind.isTermination: Boolean
     get() = this == GitFailureKind.CANCELLED || this == GitFailureKind.INTERRUPTED || this == GitFailureKind.TIMEOUT
 
+/**
+ * True when a failed write may already have reached Git and changed the repository.
+ * Cancellation, interruption, timeout, and output termination all kill an in-flight
+ * command; they do not prove that its index/worktree/ref update never happened.
+ * Capacity and start failures happen before Git starts and are deliberately excluded.
+ */
+val GitFailureKind.isIndeterminateWrite: Boolean
+    get() = isTermination ||
+        this == GitFailureKind.OUTPUT_LIMIT ||
+        this == GitFailureKind.OUTPUT_CAPTURE
+
+/** True when the write termination was a user/thread cancellation rather than a timeout. */
+val GitFailureKind.isUserCancellation: Boolean
+    get() = this == GitFailureKind.CANCELLED || this == GitFailureKind.INTERRUPTED
+
 /** A Git read/query failed and cannot be safely interpreted as a normal negative result. */
 class GitQueryException(val result: GitResult) : RuntimeException(result.diagnostic()), EnvironmentFailure
 

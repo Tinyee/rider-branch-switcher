@@ -97,7 +97,10 @@ class BranchSwitcherPanel(
         log = logger,
         gitRoot = mainRepository::resolve,
         shouldWatch = { shouldRunReflogWatch(isShowing, project.isDisposed) },
-        onExternalChange = ::scheduleStateRefresh,
+        onExternalChange = {
+            mainRepository.resolve()?.let(presetManager::refreshSubmoduleUrls)
+            scheduleStateRefresh()
+        },
     )
     private val stateDetector = RepositoryStateDetector(
         logger,
@@ -114,13 +117,14 @@ class BranchSwitcherPanel(
     // ── Explicit command wiring ─────────────────────────────────
     private val switchController = SwitchController(
         project, service, mainRepository, logger,
-        onStateChanged = ::onInternalStateChanged,
+        onStateChanged = ::onBranchChanged,
     )
     private val presetManager = PresetListManager(
         project, service, mainRepository, logger, presetsInner,
         onSwitch = switchController::runSwitch,
         onDerive = switchController::derivePresetBranch,
         onStateChanged = ::onInternalStateChanged,
+        onBranchChanged = ::onBranchChanged,
         onBusyChange = switchController::setSwitchInProgress,
     )
 
@@ -247,7 +251,7 @@ class BranchSwitcherPanel(
                 project.invokeLaterIfAlive {
                     // The shortcut path is an in-plugin switch: align the reflog watcher so it
                     // does not double-report this HEAD move, then refresh immediately.
-                    onInternalStateChanged()
+                    onBranchChanged()
                 }
             }
 
@@ -340,6 +344,11 @@ class BranchSwitcherPanel(
     private fun onInternalStateChanged() {
         reflogWatcher.alignToCurrentStamp()
         detectCurrentState()
+    }
+
+    private fun onBranchChanged() {
+        mainRepository.resolve()?.let(presetManager::refreshSubmoduleUrls)
+        onInternalStateChanged()
     }
 
     private fun logDetected(

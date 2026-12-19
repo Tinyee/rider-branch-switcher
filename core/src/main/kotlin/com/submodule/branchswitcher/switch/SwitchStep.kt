@@ -1,6 +1,8 @@
 package com.submodule.branchswitcher.switch
 
+import com.submodule.branchswitcher.git.GitFailureKind
 import com.submodule.branchswitcher.git.SwitchGitClient
+import com.submodule.branchswitcher.git.isUserCancellation
 import com.submodule.branchswitcher.log.AppLogger
 import com.submodule.branchswitcher.model.Preset
 import com.submodule.branchswitcher.model.SwitchOptions
@@ -21,6 +23,17 @@ sealed class StepResult {
     object Success : StepResult()
     /** Step completed with partial failures - continue but mark overall as warning. */
     data class Partial(val issues: List<OperationIssue>) : StepResult()
+    /**
+     * A write was terminated after Git started, so stopping and rolling back is required
+     * rather than continuing or restoring stashes inline. [cancelled] distinguishes a user
+     * cancellation from a timeout/output termination that is a failed operation.
+     */
+    data class Indeterminate(
+        val issues: List<OperationIssue>,
+        val failureKind: GitFailureKind,
+    ) : StepResult() {
+        val cancelled: Boolean get() = failureKind.isUserCancellation
+    }
 }
 
 /** Folds a step's collected issues into the pipeline control-flow result. */

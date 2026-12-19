@@ -165,6 +165,7 @@ class SwitchFlowCoordinatorTest : BasePlatformTestCase() {
         )
         val busy = CopyOnWriteArrayList<Boolean>()
         val initialFinished = CountDownLatch(1)
+        val branchChanged = AtomicInteger()
         val coordinator = newCoordinator(sink, runner, onRollbackInProgress = { busy += it })
         Files.createDirectories(rootPath().resolve("SubA"))
 
@@ -174,6 +175,7 @@ class SwitchFlowCoordinatorTest : BasePlatformTestCase() {
             log = createStringAppender {},
             operationContext = newOperationContext("switch"),
             onSwitchStart = { busy += true },
+            onSuccess = { branchChanged.incrementAndGet() },
             onFinished = {
                 busy += false
                 initialFinished.countDown()
@@ -197,6 +199,9 @@ class SwitchFlowCoordinatorTest : BasePlatformTestCase() {
         awaitUntil("manual rollback must present its failure") { sink.errors.isNotEmpty() }
         awaitUntil("manual rollback must release busy after completion") {
             busy.toList() == listOf(true, false)
+        }
+        awaitUntil("a completed rollback must publish the restored branch state") {
+            branchChanged.get() == 1
         }
 
         val outcomes = runner.executedResults.filterIsInstance<SwitchRecoveryOutcome>()

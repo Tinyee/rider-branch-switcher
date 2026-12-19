@@ -1,5 +1,8 @@
 package com.submodule.branchswitcher.switch
 
+import com.submodule.branchswitcher.git.GitFailureKind
+import com.submodule.branchswitcher.git.isIndeterminateWrite
+
 /** If resolved [SwitchOptions.pull] is enabled, pull --ff-only for each target. */
 class PullStep(
     private val scope: SwitchTargetScope = SwitchTargetScope.ALL,
@@ -16,6 +19,7 @@ class PullStep(
         }
 
         val issues = mutableListOf<OperationIssue>()
+        var terminatedWrite: GitFailureKind? = null
         for (target in context.preset.targetsFor(scope)) {
             val repositoryDirectory = resolveGitDir(context.projectRoot, target.path)
             if (!repositoryDirectory.exists() || !context.git.isGitRepo(repositoryDirectory)) continue
@@ -43,9 +47,15 @@ class PullStep(
                     repositoryPath = target.path,
                     diagnostic = pullResult.diagnostic(),
                 )
+                if (pullResult.failureKind.isIndeterminateWrite) {
+                    terminatedWrite = pullResult.failureKind
+                    break
+                }
             }
         }
-        val result = issues.toStepResult()
+        val result = terminatedWrite
+            ?.let { StepResult.Indeterminate(issues, it) }
+            ?: issues.toStepResult()
         return StepExecution(result, state)
     }
 }

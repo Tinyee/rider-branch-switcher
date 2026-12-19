@@ -1,6 +1,8 @@
 package com.submodule.branchswitcher.switch
 
+import com.submodule.branchswitcher.git.GitFailureKind
 import com.submodule.branchswitcher.git.SubmoduleRegistration
+import com.submodule.branchswitcher.git.isIndeterminateWrite
 import com.submodule.branchswitcher.log.diagnosticFingerprint
 import com.submodule.branchswitcher.model.RepoTarget
 import java.io.File
@@ -38,6 +40,7 @@ class SubmoduleTreeStep : SwitchStep {
                 updateProgress(context, index, targets.size, target.path)
                 context.operationControl?.checkCancelled()
                 current = processTarget(context, targets, target, current, issues)
+                if (current.terminatedWrite != null) break
             }
         } catch (error: SwitchStepException) {
             throw error
@@ -45,7 +48,8 @@ class SubmoduleTreeStep : SwitchStep {
             throw SwitchStepException(current.state, error)
         }
 
-        val result = issues.toStepResult()
+        val result = current.terminatedWrite?.let { StepResult.Indeterminate(issues, it) }
+            ?: issues.toStepResult()
         return StepExecution(result, current.state)
     }
 
@@ -239,12 +243,19 @@ class SubmoduleTreeStep : SwitchStep {
             val checkout = BranchCheckout.execute(context, target, directory, nextState)
             nextState = checkout.state
             issues += checkout.issues
+            val checkoutTermination = checkout.terminatedWrite
+            if (checkoutTermination != null) {
+                return SubmoduleTraversal(nextState, topology, terminatedWrite = checkoutTermination)
+            }
             if (!checkout.succeeded) {
                 nextState = disableDescendants(nextState, targets, target.path)
                 return SubmoduleTraversal(nextState, topology)
             }
 
-            pullIfEnabled(context, target, directory, issues)
+            val pullTermination = pullIfEnabled(context, target, directory, issues)
+            if (pullTermination != null) {
+                return SubmoduleTraversal(nextState, topology, terminatedWrite = pullTermination)
+            }
             if (hasDescendants(targets, target.path)) {
                 val sync = context.git.submoduleSync(directory)
                 if (!sync.ok) {
@@ -288,12 +299,12 @@ class SubmoduleTreeStep : SwitchStep {
         target: RepoTarget,
         directory: File,
         issues: MutableList<OperationIssue>,
-    ) {
-        if (!context.options.pull) return
+    ): GitFailureKind? {
+        if (!context.options.pull) return null
         val pull = context.git.pullFf(directory, target.branch)
         if (pull.ok) {
             context.log.info("pull ok - ${target.path}")
-            return
+            return null
         }
         context.log.warn("pull failed (kept local) - ${directory.path}: ${pull.diagnostic()}")
         issues += OperationIssue(
@@ -302,6 +313,7 @@ class SubmoduleTreeStep : SwitchStep {
             target.path,
             diagnostic = pull.diagnostic(),
         )
+        return pull.failureKind.takeIf { it.isIndeterminateWrite }
     }
 
     private fun rejectedTarget(state: SwitchState): PreparedSubmodule =
@@ -375,7 +387,12 @@ class SubmoduleTreeStep : SwitchStep {
         }
     }
 
-    private data class SubmoduleTraversal(val state: SwitchState, val topology: SubmoduleTopology)
+    private data class SubmoduleTraversal(
+        val state: SwitchState,
+        val topology: SubmoduleTopology,
+        /** Set when a write was terminated mid-command and the walk must stop. */
+        val terminatedWrite: GitFailureKind? = null,
+    )
     private data class PreparedSubmodule(val state: SwitchState, val directory: File?)
     private data class RegistrationLocation(val root: File, val path: String)
 

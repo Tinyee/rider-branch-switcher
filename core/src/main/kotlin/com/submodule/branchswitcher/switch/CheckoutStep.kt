@@ -37,7 +37,9 @@ class CheckoutStep : SwitchStep {
         }
 
         val checkout = BranchCheckout.execute(context, target, directory, state)
-        val result = checkout.issues.toStepResult()
+        val result = checkout.terminatedWrite
+            ?.let { StepResult.Indeterminate(checkout.issues, it) }
+            ?: checkout.issues.toStepResult()
         return StepExecution(result, checkout.state)
     }
 }

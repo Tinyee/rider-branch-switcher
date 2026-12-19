@@ -100,8 +100,10 @@ Git 命令：
 
 主仓库必须先更新，因为远端主分支可能刚增加或修改子模块。缺失子模块使用
 `git submodule update --init --recursive -- <path>` 初始化；嵌套子模块会在其直接父仓库中
-使用相对路径初始化。主仓 checkout 或 submodule sync 失败时，后续子模块目标会被禁用，
-但流水线仍会恢复此前创建的 stash。
+使用相对路径初始化。普通的主仓 checkout 或 submodule sync 失败时，后续子模块目标会被禁用，
+流水线仍会恢复此前创建的 stash。被取消、中断、超时或输出捕获终止的写入则属于结果不确定的
+mutation：checkout/pull 会停止流水线并进入失败或取消恢复，stash 会留到仓库回滚之后再恢复，
+不会直接应用可能只更新了一半的工作树。
 
 完整切换、右键单仓切换和 Derive 共用 `SubmoduleTopology.isUnregistered` 写入门禁。
 已经不在当前 `.gitmodules` 图中的旧 worktree 会保留在磁盘上，但这些入口不会再修改它。
@@ -189,6 +191,9 @@ SwitchController
 
 `DeriveBranchExecutor` 明确分成三个阶段：检查全部目标、记录全部 checkpoint、创建分支。
 前两个阶段是原子门禁，只要任意仓库不安全或无法记录 checkpoint，就不会修改任何仓库。
+创建分支被取消、中断、超时或输出终止时，结果记为 `ROLLBACK_REQUIRED`，停止后续分支写入并
+立即纳入回滚计划。回滚 checkout 后会同时验证原分支名和 checkpoint SHA，删除后还会确认派生分支
+确实不存在；任何后置条件不满足都会保留待处理路径和派生分支。
 `DeriveBranchRunner` 管理任务取消；取消发生后，它会在已取消的 Git 会话关闭后，打开新会话
 执行回滚。回滚结果只记录仍待处理的仓库路径；如果回滚中途被取消，新会话只重试这些路径，
 既不会漏掉清理，也不会重复删除已经恢复的分支。`SwitchController` 只保留写锁、

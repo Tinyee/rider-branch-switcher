@@ -159,6 +159,45 @@ class SwitchExecutorCancelTest : SwitchExecutorTestBase() {
     }
 
     @Test
+    fun `timed out checkout fails the switch and defers WIP restoration to recovery`() {
+        var stashApplyCalls = 0
+        val timedOutGit = object : GitClient by fakeGit {
+            override fun inspectRepositoryState(workDir: File): GitRepositoryInspection =
+                inspectRepositoryStateFallback(workDir)
+
+            override fun isDirty(workDir: File): Boolean = true
+            override fun checkoutExisting(workDir: File, branch: String): GitResult =
+                GitResult("checkout", -1, "", "timeout after 30s")
+
+            override fun stashApply(workDir: File, oid: String): GitResult {
+                stashApplyCalls++
+                return GitResult("stash apply", 0, "", "")
+            }
+        }
+        val executor = SwitchExecutor(
+            projectRoot,
+            createStringAppender { log += it },
+            timedOutGit,
+        )
+
+        val result = executor.executeResultTest(
+            Preset("test", "dev", emptyMap()),
+            SwitchOptions(DirtyAction.Stash, pull = false, fetchFirst = false),
+        )
+
+        assertEquals("a terminated checkout must not be downgraded to partial", SwitchExecutionStatus.FAILED, result.status)
+        assertEquals("WIP must stay stashed until a torn checkout is rolled back", 0, stashApplyCalls)
+        val stash = result.state.stashesSnapshot().single()
+        assertEquals(".", stash.repositoryPath)
+        assertFalse("recovery, not inline restore, must own the next attempt", stash.restoreAttempted)
+        assertTrue(result.issues.any { it.code == OperationIssueCode.CHECKOUT_FAILED })
+
+        val outcome = recovery(timedOutGit).recover(result)
+        assertTrue(outcome.ok)
+        assertEquals("recovery restores WIP after repository rollback", 1, stashApplyCalls)
+    }
+
+    @Test
     fun `Git exception inside dirty step returns failed execution with latest state`() {
         initGitRepo(File(projectRoot.toFile(), "SubA"))
         val dirtyGit = object : GitClient by fakeGit {

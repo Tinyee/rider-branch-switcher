@@ -174,6 +174,10 @@ fun SwitchPreflightGitClient.inspectPreflightFallback(
  */
 fun GitRepositoryQuery.resolveHeadAndBranch(workDir: File): HeadAndBranch? {
     val atomic = headAndBranch(workDir)
-    val sha = atomic?.sha ?: revParseHead(workDir) ?: return null
-    return HeadAndBranch(sha, atomic?.branch ?: currentBranch(workDir))
+    // A non-null atomic result is authoritative even when branch is null (detached HEAD)
+    // or sha is null (unborn HEAD). Re-reading a missing branch would both add a process and
+    // let a concurrent checkout pair the atomic SHA with a different branch name.
+    if (atomic != null) return atomic.takeIf { it.sha != null }
+    val sha = revParseHead(workDir) ?: return null
+    return HeadAndBranch(sha, currentBranch(workDir))
 }
