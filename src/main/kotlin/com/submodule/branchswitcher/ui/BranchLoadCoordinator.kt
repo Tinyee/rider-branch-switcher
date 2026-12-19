@@ -11,6 +11,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -46,7 +49,7 @@ internal class BranchLoadHandle(
  */
 internal class BranchLoadCoordinator(
     private val scope: CoroutineScope,
-    maxConcurrentLoads: Int = GIT_PROCESS_BACKGROUND_BUDGET,
+    private val maxConcurrentLoads: Int = GIT_PROCESS_BACKGROUND_BUDGET,
     private val openOperation: () -> GitOperationSession,
 ) {
     private val permits = Semaphore(maxConcurrentLoads.coerceAtLeast(1))
@@ -90,11 +93,14 @@ internal class BranchLoadCoordinator(
     }
 
     /**
-     * Sequentially refreshes every registered submodule in one operation: fetch when checked
-     * out, then always re-list fresh `ls-remote` heads (cache invalidated first) and union
-     * them with the local branches. [onResult] is invoked on the coordinator's background
-     * dispatcher with the split outcome; a submodule that lists no branches (neither local
-     * nor remote) lands in [SubmoduleRefreshOutcome.failedPaths]. Cancellation propagates.
+     * Refreshes every registered submodule in one operation: fetch when checked out, then
+     * always re-list fresh `ls-remote` heads (cache invalidated first) and union them with
+     * the local branches. Submodules are independent, so up to the coordinator's concurrency
+     * limit refresh in parallel using the same shared permits as every other branch load;
+     * the outcome still preserves registration order. [onResult] is invoked on the
+     * coordinator's background dispatcher with the split outcome; a submodule that lists
+     * no branches (neither local nor remote) lands in
+     * [SubmoduleRefreshOutcome.failedPaths]. Cancellation propagates.
      */
     @Suppress("TooGenericExceptionCaught") // a non-ok submodule refresh is reported as a result, never thrown
     fun refreshRemoteSubmodules(
@@ -103,25 +109,36 @@ internal class BranchLoadCoordinator(
         cache: RemoteBranchCache,
         log: AppLogger,
         onResult: (Result<SubmoduleRefreshOutcome>) -> Unit,
-    ): BranchLoadHandle = launchInternal { operation ->
+    ): BranchLoadHandle = launchInternal(holdPermit = false) { operation ->
         try {
+            val results = arrayOfNulls<List<String>?>(registrations.size)
+            coroutineScope {
+                registrations.mapIndexed { index, registration ->
+                    async {
+                        // Each submodule takes a shared coordinator permit, so a refresh
+                        // sweep never exceeds the same load budget as ordinary row loads.
+                        permits.withPermit {
+                            currentCoroutineContext().ensureActive()
+                            results[index] = refreshSubmoduleUnion(
+                                operation,
+                                File(root, registration.path),
+                                SubmoduleSource(root, registration.path, registration.url),
+                                cache,
+                                log,
+                                // A single failure in the sweep must not abort the remaining submodules.
+                                continueOnFetchFailure = true,
+                                // A cancelled Git read stays a failure result for the sweep so the
+                                // caller's in-flight flag is always released by onResult.
+                                normalizeCancellation = false,
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
             val succeeded = linkedMapOf<String, List<String>>()
             val failedPaths = mutableListOf<String>()
-            for (registration in registrations) {
-                currentCoroutineContext().ensureActive()
-                val dir = File(root, registration.path)
-                val branches = refreshSubmoduleUnion(
-                    operation,
-                    dir,
-                    SubmoduleSource(root, registration.path, registration.url),
-                    cache,
-                    log,
-                    // A single failure in the sweep must not abort the remaining submodules.
-                    continueOnFetchFailure = true,
-                    // A cancelled Git read stays a failure result for the sweep so the
-                    // caller's in-flight flag is always released by onResult.
-                    normalizeCancellation = false,
-                )
+            registrations.forEachIndexed { index, registration ->
+                val branches = results[index]
                 if (branches == null) failedPaths += registration.path else succeeded[registration.path] = branches
             }
             if (!closed.get()) onResult(Result.success(SubmoduleRefreshOutcome(succeeded, failedPaths)))
@@ -137,26 +154,38 @@ internal class BranchLoadCoordinator(
      * Git operation session that is cancelled when the Tool Window closes. The block
      * executes on the IO dispatcher; a closed coordinator skips execution entirely.
      */
-    private fun launchInternal(block: suspend (GitWorkflowClient) -> Unit): BranchLoadHandle {
+    private fun launchInternal(
+        holdPermit: Boolean = true,
+        block: suspend (GitWorkflowClient) -> Unit,
+    ): BranchLoadHandle {
         val state = SessionCancelGuard()
         val job = scope.launch {
-            permits.withPermit {
-                if (closed.get()) return@withPermit
-                val operation = openOperation()
-                state.attach(operation)
-                try {
-                    ensureActive()
-                    withContext(Dispatchers.IO) { block(operation) }
-                } finally {
-                    state.detach(operation)
-                    operation.close()
-                }
+            if (holdPermit) {
+                permits.withPermit { runOperation(state, block) }
+            } else {
+                runOperation(state, block)
             }
         }
         val handle = BranchLoadHandle(job, state::cancel)
         activeLoads.add(handle)
         job.invokeOnCompletion { activeLoads.remove(handle) }
         return handle
+    }
+
+    private suspend fun runOperation(
+        state: SessionCancelGuard,
+        block: suspend (GitWorkflowClient) -> Unit,
+    ) {
+        if (closed.get()) return
+        val operation = openOperation()
+        state.attach(operation)
+        try {
+            currentCoroutineContext().ensureActive()
+            withContext(Dispatchers.IO) { block(operation) }
+        } finally {
+            state.detach(operation)
+            operation.close()
+        }
     }
 
     /**

@@ -4,9 +4,12 @@ import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.git.GitResult
 import com.submodule.branchswitcher.git.SubmoduleRegistration
+import com.submodule.branchswitcher.git.impl.GIT_PROCESS_BACKGROUND_BUDGET
 import com.submodule.branchswitcher.log.createStringAppender
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -16,6 +19,7 @@ import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class BranchLoadCoordinatorTest {
 
@@ -123,6 +127,176 @@ class BranchLoadCoordinatorTest {
         assertTrue("uninitialized submodule must skip fetch", "SubUninit" !in fetchedDirs)
         assertTrue("uninitialized submodule must still ls-remote", "https://example.com/SubUninit.git" in listedUrls)
         // SubUninit runs after the failing SubBad, so its ls-remote proves continue-on-failure.
+    }
+
+    @Test
+    fun `refreshRemoteSubmodules probes submodules concurrently within the load budget`() {
+        val root = Files.createTempDirectory("coord-refresh-concurrent")
+        val paths = listOf("SubA", "SubB", "SubC")
+        paths.forEach { Files.createDirectories(root.resolve(it).resolve(".git")) }
+        val activeFetch = AtomicInteger(0)
+        val maxActiveFetch = AtomicInteger(0)
+        val twoActive = CountDownLatch(1)
+        val overlapFailed = AtomicBoolean(false)
+        val finished = CountDownLatch(1)
+        var outcome: SubmoduleRefreshOutcome? = null
+        val coordinator = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
+            refreshOperation(
+                fetchByDir = {
+                    val active = activeFetch.incrementAndGet()
+                    maxActiveFetch.accumulateAndGet(active, ::maxOf)
+                    if (active == 2) twoActive.countDown()
+                    if (!twoActive.await(5, TimeUnit.SECONDS)) overlapFailed.set(true)
+                    activeFetch.decrementAndGet()
+                    GitResult("fetch", 0, "", "")
+                },
+                branchesByDir = { dir -> listOf("branch-$dir") },
+            )
+        }
+        val registrations = paths.mapIndexed { index, path ->
+            SubmoduleRegistration(path, "s$index", "", null)
+        }
+
+        coordinator.refreshRemoteSubmodules(
+            root.toFile(),
+            registrations,
+            RemoteBranchCache(),
+            createStringAppender {},
+        ) { result ->
+            outcome = result.getOrNull()
+            finished.countDown()
+        }
+
+        assertTrue("refresh should finish", finished.await(loadCompletionTimeoutSeconds, TimeUnit.SECONDS))
+        assertFalse("refresh must not wait for one submodule fetch before starting another", overlapFailed.get())
+        assertTrue("at least two fetches must overlap", maxActiveFetch.get() >= 2)
+        assertTrue(
+            "refresh must stay within the background process budget",
+            maxActiveFetch.get() <= GIT_PROCESS_BACKGROUND_BUDGET,
+        )
+        assertEquals(paths, requireNotNull(outcome).succeeded.keys.toList())
+    }
+
+    @Test
+    fun `parallel refresh preserves registration order when completion order is reversed`() {
+        val root = Files.createTempDirectory("coord-refresh-order")
+        listOf("SubA", "SubB").forEach { Files.createDirectories(root.resolve(it).resolve(".git")) }
+        val subBFinished = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        var outcome: SubmoduleRefreshOutcome? = null
+        val coordinator = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
+            refreshOperation(
+                branchesByDir = { dir ->
+                    if (dir == "SubA") {
+                        if (!subBFinished.await(5, TimeUnit.SECONDS)) {
+                            error("SubB should finish before SubA")
+                        }
+                        listOf("branch-a")
+                    } else {
+                        subBFinished.countDown()
+                        listOf("branch-b")
+                    }
+                },
+            )
+        }
+
+        coordinator.refreshRemoteSubmodules(
+            root.toFile(),
+            listOf(
+                SubmoduleRegistration("SubA", "sa", "", null),
+                SubmoduleRegistration("SubB", "sb", "", null),
+            ),
+            RemoteBranchCache(),
+            createStringAppender {},
+        ) { result ->
+            outcome = result.getOrNull()
+            finished.countDown()
+        }
+
+        assertTrue("refresh should finish", finished.await(loadCompletionTimeoutSeconds, TimeUnit.SECONDS))
+        val succeeded = requireNotNull(outcome).succeeded
+        assertEquals(listOf("SubA", "SubB"), succeeded.keys.toList())
+        assertEquals(listOf("branch-a"), succeeded["SubA"])
+        assertEquals(listOf("branch-b"), succeeded["SubB"])
+    }
+
+    @Test
+    fun `parallel refresh isolates one failing submodule`() {
+        val root = Files.createTempDirectory("coord-refresh-isolation")
+        val paths = listOf("SubGoodA", "SubBad", "SubGoodB")
+        paths.forEach { Files.createDirectories(root.resolve(it).resolve(".git")) }
+        val finished = CountDownLatch(1)
+        var outcome: SubmoduleRefreshOutcome? = null
+        val coordinator = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
+            refreshOperation(
+                fetchByDir = { dir ->
+                    if (dir == "SubBad") GitResult("fetch", 1, "", "offline") else GitResult("fetch", 0, "", "")
+                },
+                branchesByDir = { dir ->
+                    if (dir == "SubBad") error("local unavailable") else listOf("branch-$dir")
+                },
+            )
+        }
+
+        coordinator.refreshRemoteSubmodules(
+            root.toFile(),
+            paths.mapIndexed { index, path -> SubmoduleRegistration(path, "s$index", "", null) },
+            RemoteBranchCache(),
+            createStringAppender {},
+        ) { result ->
+            outcome = result.getOrNull()
+            finished.countDown()
+        }
+
+        assertTrue("refresh should finish", finished.await(loadCompletionTimeoutSeconds, TimeUnit.SECONDS))
+        val result = requireNotNull(outcome)
+        assertEquals(listOf("SubGoodA", "SubGoodB"), result.succeeded.keys.toList())
+        assertEquals(listOf("SubBad"), result.failedPaths)
+    }
+
+    @Test
+    fun `close cancels in-flight parallel refresh fetches`() {
+        val root = Files.createTempDirectory("coord-refresh-cancel")
+        val paths = listOf("SubA", "SubB")
+        paths.forEach { Files.createDirectories(root.resolve(it).resolve(".git")) }
+        val started = CountDownLatch(paths.size)
+        val exited = CountDownLatch(paths.size)
+        val cancelled = AtomicBoolean(false)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val coordinator = BranchLoadCoordinator(scope) {
+            refreshOperation(
+                onCancel = { cancelled.set(true) },
+                fetchByDir = {
+                    started.countDown()
+                    try {
+                        while (!cancelled.get()) Thread.sleep(10)
+                        GitResult("fetch", -1, "", "cancelled")
+                    } finally {
+                        exited.countDown()
+                    }
+                },
+            )
+        }
+        try {
+            coordinator.refreshRemoteSubmodules(
+                root.toFile(),
+                paths.mapIndexed { index, path -> SubmoduleRegistration(path, "s$index", "", null) },
+                RemoteBranchCache(),
+                createStringAppender {},
+            ) { }
+            assertTrue(
+                "both submodule fetches should start",
+                started.await(loadCompletionTimeoutSeconds, TimeUnit.SECONDS),
+            )
+
+            coordinator.close()
+
+            assertTrue("close must cancel the shared refresh session", cancelled.get())
+            assertTrue("in-flight fetches must exit", exited.await(loadCompletionTimeoutSeconds, TimeUnit.SECONDS))
+        } finally {
+            coordinator.close()
+            scope.cancel()
+        }
     }
 
     /** Typed Git session routing `cancel` to a callback. */

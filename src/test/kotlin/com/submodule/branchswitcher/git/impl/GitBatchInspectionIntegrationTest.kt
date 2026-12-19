@@ -104,6 +104,51 @@ class GitBatchInspectionIntegrationTest {
     }
 
     @Test
+    fun `clean switching preflight skips untracked query while dirty collisions are still probed`() {
+        val submodulePaths = (1..4).map { "Sub$it" }
+        initializeRepository(root.toFile())
+        val mainBranch = gitOutput(root.toFile(), "branch", "--show-current")
+        // Independent test repositories sit below the main worktree; keep the main
+        // worktree clean so the clean-repo preflight path is actually exercised.
+        File(root.toFile(), ".git/info/exclude").appendText(
+            submodulePaths.joinToString("\n", postfix = "\n") { "$it/" },
+        )
+        submodulePaths.forEach { path ->
+            initializeRepository(root.resolve(path).toFile())
+            runGit(root.resolve(path).toFile(), "branch", "dev")
+        }
+        runGit(root.toFile(), "branch", "dev")
+        val starts = AtomicInteger(0)
+        val git = GitOps(timeoutSeconds = 10) { builder ->
+            starts.incrementAndGet()
+            builder.start()
+        }
+        val preset = Preset("CleanSwitch", "dev", submodulePaths.associateWith { "dev" })
+
+        val rows = SwitchPreflight(git).probe(root, preset)
+
+        assertEquals(5, rows.size)
+        assertTrue(rows.all { it.needsSwitch && it.probeError == null })
+        assertEquals("status, remote and refs per clean repository", 15, starts.get())
+
+        val main = root.toFile()
+        runGit(main, "checkout", "--quiet", "-b", "dev2")
+        File(main, "target.txt").writeText("tracked on dev2\n")
+        runGit(main, "add", "target.txt")
+        runGit(main, "commit", "--quiet", "-m", "track target")
+        runGit(main, "checkout", "--quiet", mainBranch)
+        File(main, "target.txt").writeText("untracked on main\n")
+
+        val dirtyRow = SwitchPreflight(git).probe(
+            root,
+            Preset("DirtySwitch", "dev2", submodulePaths.associateWith { "dev" }),
+        ).first { it.path == "." }
+
+        assertEquals(1, dirtyRow.dirtyCount)
+        assertEquals(setOf("target.txt"), dirtyRow.untrackedCollisions)
+    }
+
+    @Test
     fun `tracked stash apply restores the requested oid and retains recovery backups`() {
         initializeRepository(root.toFile())
         val repository = root.toFile()

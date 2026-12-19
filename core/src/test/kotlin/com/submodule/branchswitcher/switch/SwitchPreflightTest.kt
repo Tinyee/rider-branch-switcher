@@ -13,6 +13,9 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 
 class SwitchPreflightTest {
@@ -199,6 +202,10 @@ class SwitchPreflightTest {
     @Test
     fun `probe computes untracked collisions for a repo being switched`() {
         val collisionGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection =
+                inspectPreflightFallback(workDir, targetBranches)
+
+            override fun dirtyFileCount(workDir: File): Int = 1
             override fun untrackedFiles(workDir: File): List<String> = listOf("Assets/Foo.meta", "src/dirty.kt")
             override fun targetBranchMatches(workDir: File, branch: String, paths: List<String>): List<String> =
                 listOf("Assets/Foo.meta") // only the meta is tracked on the target branch
@@ -208,9 +215,33 @@ class SwitchPreflightTest {
     }
 
     @Test
+    fun `clean repo skips untracked collision query`() {
+        val untrackedCalls = AtomicInteger(0)
+        val cleanGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection =
+                inspectPreflightFallback(workDir, targetBranches)
+
+            override fun untrackedFiles(workDir: File): List<String> {
+                untrackedCalls.incrementAndGet()
+                return listOf("Assets/Foo.meta")
+            }
+        }
+
+        val rows = SwitchPreflight(cleanGit).probe(projectRoot, Preset("test", "dev"))
+
+        assertTrue(rows.single().needsSwitch)
+        assertEquals(emptySet<String>(), rows.single().untrackedCollisions)
+        assertEquals(0, untrackedCalls.get())
+    }
+
+    @Test
     fun `no untracked files skips the target-branch query`() {
         val matches = AtomicInteger(0)
         val collisionGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection =
+                inspectPreflightFallback(workDir, targetBranches)
+
+            override fun dirtyFileCount(workDir: File): Int = 1
             override fun untrackedFiles(workDir: File): List<String> = emptyList()
             override fun targetBranchMatches(workDir: File, branch: String, paths: List<String>): List<String> {
                 matches.incrementAndGet()
@@ -226,6 +257,10 @@ class SwitchPreflightTest {
     fun `already-on-target repo does not run the collision query`() {
         val matches = AtomicInteger(0)
         val collisionGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection =
+                inspectPreflightFallback(workDir, targetBranches)
+
+            override fun dirtyFileCount(workDir: File): Int = 1
             override fun untrackedFiles(workDir: File): List<String> = listOf("Assets/Foo.meta")
             override fun targetBranchMatches(workDir: File, branch: String, paths: List<String>): List<String> {
                 matches.incrementAndGet()
@@ -245,6 +280,7 @@ class SwitchPreflightTest {
             override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection =
                 inspectPreflightFallback(workDir, targetBranches)
 
+            override fun dirtyFileCount(workDir: File): Int = 1
             override fun localBranchExists(workDir: File, branch: String): Boolean = false
             override fun remoteBranchExists(workDir: File, branch: String): Boolean = false
             override fun untrackedFiles(workDir: File): List<String> = listOf("Assets/Foo.meta")
@@ -261,6 +297,10 @@ class SwitchPreflightTest {
     @Test
     fun `collision query failure degrades the row to fail-closed`() {
         val failingGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection =
+                inspectPreflightFallback(workDir, targetBranches)
+
+            override fun dirtyFileCount(workDir: File): Int = 1
             override fun untrackedFiles(workDir: File): List<String> = listOf("Assets/Foo.meta")
             override fun targetBranchMatches(workDir: File, branch: String, paths: List<String>): List<String> =
                 throw java.io.IOException("ls-tree failed")
@@ -283,5 +323,201 @@ class SwitchPreflightTest {
         }
         val preflight = SwitchPreflight(cancelledGit)
         preflight.probe(projectRoot, Preset("test", "main"))
+    }
+
+    @Test
+    fun `probes independent repositories concurrently`() {
+        val started = AtomicInteger(0)
+        val bothStarted = CountDownLatch(1)
+        val blockingGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection {
+                if (started.incrementAndGet() == 2) bothStarted.countDown()
+                if (!bothStarted.await(5, TimeUnit.SECONDS)) {
+                    throw AssertionError("probes must overlap")
+                }
+                return GitRepositoryInspection(
+                    isGitRepository = true,
+                    currentBranch = "dev",
+                    head = "abc123",
+                    dirtyFileCount = 0,
+                )
+            }
+        }
+
+        val rows = SwitchPreflight(blockingGit).probe(
+            projectRoot,
+            Preset("test", "dev", mapOf("SubA" to "dev")),
+        )
+
+        assertEquals(listOf(".", "SubA"), rows.map { it.path })
+        assertEquals(2, started.get())
+    }
+
+    @Test
+    fun `probe keeps rows in target order while progress follows completion order`() {
+        File(projectRoot.toFile(), "a").mkdirs()
+        File(projectRoot.toFile(), "b").mkdirs()
+        val firstProgress = CountDownLatch(1)
+        val secondProgress = CountDownLatch(1)
+        val orderedGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection {
+                when (workDir.name) {
+                    "b" -> Unit
+                    "a" -> {
+                        if (!firstProgress.await(5, TimeUnit.SECONDS)) {
+                            throw AssertionError("b should be reported before a completes")
+                        }
+                    }
+                    else -> {
+                        if (!secondProgress.await(5, TimeUnit.SECONDS)) {
+                            throw AssertionError("a should be reported before the main repository completes")
+                        }
+                    }
+                }
+                return GitRepositoryInspection(
+                    isGitRepository = true,
+                    currentBranch = "main",
+                    head = "abc123",
+                    dirtyFileCount = 0,
+                )
+            }
+        }
+        val progress = mutableListOf<Triple<Int, Int, String>>()
+
+        val rows = SwitchPreflight(orderedGit).probe(
+            projectRoot,
+            Preset("test", "dev", linkedMapOf("a" to "dev", "b" to "dev")),
+            onProgress = { index, total, label ->
+                progress += Triple(index, total, label)
+                if (progress.size == 1) firstProgress.countDown()
+                if (progress.size == 2) secondProgress.countDown()
+            },
+        )
+
+        assertEquals(listOf(".", "a", "b"), rows.map { it.path })
+        assertEquals(listOf(0, 1, 2), progress.map { it.first })
+        assertTrue(progress.all { it.second == 3 })
+        assertEquals(listOf("b", "a", projectRoot.fileName.toString()), progress.map { it.third })
+    }
+
+    @Test
+    fun `probe honors configured concurrency limit`() {
+        val submodules = (1..5).associate { index ->
+            File(projectRoot.toFile(), "sub-$index").mkdirs()
+            "sub-$index" to "dev"
+        }
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val twoActive = CountDownLatch(1)
+        val boundedGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection {
+                val current = active.incrementAndGet()
+                maxActive.accumulateAndGet(current, ::maxOf)
+                if (current == 2) twoActive.countDown()
+                try {
+                    assertTrue("two probes should overlap", twoActive.await(5, TimeUnit.SECONDS))
+                    Thread.sleep(20)
+                    return GitRepositoryInspection(
+                        isGitRepository = true,
+                        currentBranch = "dev",
+                        head = "abc123",
+                        dirtyFileCount = 0,
+                    )
+                } finally {
+                    active.decrementAndGet()
+                }
+            }
+        }
+        val rows = SwitchPreflight(boundedGit, maxConcurrency = 2).probe(
+            projectRoot,
+            Preset("test", "dev", submodules),
+        )
+
+        assertEquals(1 + submodules.size, rows.size)
+        assertEquals(2, maxActive.get())
+    }
+
+    @Test
+    fun `ordinary probe failure in parallel keeps other rows`() {
+        File(projectRoot.toFile(), "bad").mkdirs()
+        File(projectRoot.toFile(), "good").mkdirs()
+        val failureThread = AtomicReference<Thread?>()
+        val failedPaths = mutableListOf<String>()
+        val mixedGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection {
+                if (workDir.name == "bad") throw java.io.IOException("bad probe")
+                return GitRepositoryInspection(
+                    isGitRepository = true,
+                    currentBranch = "dev",
+                    head = "abc123",
+                    dirtyFileCount = 0,
+                )
+            }
+        }
+
+        val rows = SwitchPreflight(
+            mixedGit,
+            onProbeFailure = { path, _ ->
+                failedPaths += path
+                failureThread.set(Thread.currentThread())
+            },
+        ).probe(projectRoot, Preset("test", "dev", mapOf("bad" to "dev", "good" to "dev")))
+
+        assertEquals(listOf(".", "bad", "good"), rows.map { it.path })
+        assertEquals(listOf("bad"), failedPaths)
+        assertEquals(Thread.currentThread(), failureThread.get())
+        assertTrue(rows[1].probeError!!.contains("bad probe"))
+        assertEquals(null, rows[2].probeError)
+    }
+
+    @Test
+    fun `operation cancellation aborts and interrupts in-flight probes`() {
+        File(projectRoot.toFile(), "a").mkdirs()
+        val started = CountDownLatch(2)
+        val interrupted = CountDownLatch(2)
+        val blockingGit = object : GitClient by fakeGit {
+            override fun inspectPreflight(workDir: File, targetBranches: Set<String>): GitRepositoryInspection {
+                started.countDown()
+                try {
+                    while (true) Thread.sleep(10)
+                } catch (error: InterruptedException) {
+                    interrupted.countDown()
+                    throw OperationCancelledException("probe cancelled", error)
+                }
+            }
+        }
+        val control = object : OperationControl {
+            @Volatile var cancelled = false
+            override fun checkCancelled() {
+                if (cancelled) throw OperationCancelledException("operation cancelled")
+            }
+            override val isCanceled: Boolean get() = cancelled
+        }
+        val failure = AtomicReference<Throwable?>()
+        val caller = Thread {
+            try {
+                SwitchPreflight(blockingGit).probe(
+                    projectRoot,
+                    Preset("test", "dev", mapOf("a" to "dev")),
+                    control,
+                )
+            } catch (error: Throwable) {
+                failure.set(error)
+            }
+        }.apply { isDaemon = true }
+        caller.start()
+        try {
+            assertTrue("probes should start", started.await(5, TimeUnit.SECONDS))
+            control.cancelled = true
+            caller.join(5_000)
+
+            assertFalse("probe must return promptly after cancellation", caller.isAlive)
+            assertTrue(failure.get() is OperationCancelledException)
+            assertTrue("in-flight workers must be interrupted", interrupted.await(5, TimeUnit.SECONDS))
+        } finally {
+            control.cancelled = true
+            caller.interrupt()
+            caller.join(5_000)
+        }
     }
 }

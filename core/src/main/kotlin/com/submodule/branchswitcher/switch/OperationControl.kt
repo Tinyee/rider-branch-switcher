@@ -11,6 +11,9 @@ package com.submodule.branchswitcher.switch
  *
  * For session-owned cancellation — cancelling a live Git process even when the request
  * arrived before the session was attached — use `SessionCancelGuard` (operation package).
+ *
+ * Implementations must tolerate concurrent calls from worker threads: parallel read
+ * probes poll cancellation while the caller may also check it between scheduling steps.
  */
 interface OperationControl {
     /** Throws [OperationCancelledException] if the operation has been cancelled. */

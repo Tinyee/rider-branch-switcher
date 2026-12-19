@@ -152,6 +152,10 @@
 - Batch repository-state and preflight metadata reads, reducing real Git CLI
   process use to one process per repository for state refresh and at most three
   for first-time preflight without reusing snapshots in write or recovery steps.
+- Probe preset repositories with bounded parallelism during switch preview, and
+  refresh all submodule branches with bounded parallelism, keeping row/result
+  order deterministic; clean previews also skip the untracked-files collision
+  query because the status inspection already proved there are no untracked files.
 - Retain and report submodules initialized before a later switch failure or
   cancellation instead of deleting worktrees without a checkpoint.
 - Compile against the IntelliJ Platform 2025.1 API baseline with Java 21 and
@@ -439,7 +443,9 @@
 - Remove the experimental quick-switch text field and local telemetry feature
   before public release.
 - Remove the stale manual 51-repository wall-clock benchmark; deterministic Git
-  call-budget and real process-budget tests retain large-project coverage.
+  call-budget and real process-budget tests retain large-project coverage, and a
+  replacement manual benchmark uses registered submodules and reports both
+  wall-clock time and Git process counts without timing assertions.
 
 ### Quality
 
@@ -480,6 +486,10 @@
   entry is re-applied by the runner without rollback, and a completed switch's
   interrupted restore drops an approved stash it left behind) and for the
   cancel-interrupted restore flag that suppresses the retry.
+- Add tests for bounded-parallel preflight and refresh-all (overlap, concurrency
+  limit, deterministic ordering, failure isolation, cancellation) and real-Git
+  coverage showing clean switching preflight skips untracked queries while dirty
+  collisions are still detected.
 
 ## [0.6.0] - 2026-06-13
 

@@ -119,6 +119,7 @@ tasks {
         // processes, so running too many test classes in parallel causes CPU
         // saturation without improving wall-clock time.
         maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+        filter { excludeTestsMatching("com.submodule.branchswitcher.benchmark.*") }
     }
 
     register("pureTest") {
@@ -210,5 +211,27 @@ tasks {
         group = "verification"
         description = "Run scoped PIT mutation testing for core pure rules. Heavy; manual only, not part of releaseCheck."
         dependsOn(":core:pitest")
+    }
+
+    register<Test>("benchmark") {
+        group = "verification"
+        description = "Manual real-Git large-repository benchmark. Not part of test or releaseCheck. " +
+            "Options: -PbenchmarkRepos=20 -PbenchmarkRuns=3 -PbenchmarkWarmup=1"
+        useJUnitPlatform()
+        timeout.set(Duration.ofMinutes(15))
+        maxParallelForks = 1
+        maxHeapSize = "1g"
+        // Mirror the platform test classpath: IntelliJ Platform adds its runtime jars
+        // to the standard test task, while a custom Test task starts with only the
+        // plain test runtime classpath.
+        testClassesDirs = named<Test>("test").get().testClassesDirs
+        classpath = named<Test>("test").get().classpath
+        filter { includeTestsMatching("com.submodule.branchswitcher.benchmark.LargeRepoBenchmark") }
+        systemProperty("benchmarkEnabled", "true")
+        systemProperty("benchmarkRepos", providers.gradleProperty("benchmarkRepos").getOrElse("20"))
+        systemProperty("benchmarkRuns", providers.gradleProperty("benchmarkRuns").getOrElse("3"))
+        systemProperty("benchmarkWarmup", providers.gradleProperty("benchmarkWarmup").getOrElse("1"))
+        testLogging { showStandardStreams = true }
+        outputs.upToDateWhen { false }
     }
 }

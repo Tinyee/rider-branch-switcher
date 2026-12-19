@@ -787,6 +787,31 @@ Known deferred items (unbounded remote caches, the `PresetConfig` nine-type
 split, `addHistory` dedup, unknown-persisted-string normalization, and the
 recorded Lows) remain open on the roadmap, unchanged.
 
+## 2026-12-19 - Large-Repository Benchmark And Read-Path Parallelism
+
+Manual performance validation is restored as a real-Git benchmark task rather
+than an automatic timing test:
+
+- `./gradlew benchmark` creates one main repository plus real registered
+  submodules backed by a local bare remote, then reports median/min/max wall
+  clock and Git process starts for preflight, state refresh, refresh-all
+  submodule branches, and the full switch pipeline. It is excluded from normal
+  tests and `releaseCheck`, and the test class is opt-in via
+  `-DbenchmarkEnabled=true` so IDE run-all skips it; timings remain diagnostic
+  and never become CI thresholds.
+- Switch preview probes independent repositories on a bounded worker pool
+  (default 3, matching the background process budget). Returned rows keep target
+  order, callbacks run on the caller thread in completion order, progress counts
+  completed probes, and cancellation interrupts in-flight workers. A clean
+  inspection also skips the untracked-files collision query because the single
+  status read already includes untracked entries.
+- Refresh-all submodule branches uses the coordinator's load budget for bounded
+  parallel per-submodule work while preserving registration order in
+  `succeeded` and `failedPaths`. Each submodule still fetches before relisting
+  local and remote branches; failures remain isolated per submodule.
+- Write steps in the switch pipeline remain sequential: main-first ordering,
+  topology discovery, dirty handling, and recovery depend on that order.
+
 ## Maintenance
 
 Record temporary findings in the relevant issue or pull request. Add to this

@@ -55,6 +55,14 @@ formal release metadata for each local build.
 
 ## Optional Diagnostics
 
+- `./gradlew benchmark` runs the manual real-Git large-repository benchmark
+  against one main repository plus registered submodules on a local bare remote.
+  It reports median/min/max wall-clock time and Git process starts for preflight,
+  repository-state refresh, refresh-all submodule branches, and the full switch
+  pipeline. Override the defaults with `-PbenchmarkRepos=20`,
+  `-PbenchmarkRuns=3`, and `-PbenchmarkWarmup=1`. It has no timing assertions
+  and is excluded from `test` and `releaseCheck`; the benchmark class is also
+  opt-in via `-DbenchmarkEnabled=true`, so IDE "run all tests" skips it.
 - `./gradlew pitestCore` runs scoped mutation testing for pure decision logic in the
   `core` module. The mutation threshold is set to the measured achievable score
   (~88%) rather than an aspirational value, so the diagnostic stays green and
