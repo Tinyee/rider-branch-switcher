@@ -3,6 +3,7 @@ package com.submodule.branchswitcher.ui
 import com.intellij.openapi.project.Project
 import com.submodule.branchswitcher.Bundle
 import com.submodule.branchswitcher.Notifier
+import com.submodule.branchswitcher.isOperationCancellation
 import com.submodule.branchswitcher.log.AppLogger
 import com.submodule.branchswitcher.log.OperationContext
 import com.submodule.branchswitcher.log.logFailure
@@ -20,7 +21,6 @@ import com.submodule.branchswitcher.switch.SwitchRecoveryExecutor
 import com.submodule.branchswitcher.switch.SwitchExecutionResult
 import com.submodule.branchswitcher.workflow.SwitchRunner
 import com.submodule.branchswitcher.workflow.WriteOperationLauncher
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -144,19 +144,13 @@ internal class SwitchFlowCoordinator(
         service.scope.launch(Dispatchers.Default) {
             val probeResult = try {
                 preflight(root, preset, log, operationContext)
-            } catch (_: CancellationException) {
-                log.withContext(operationContext).info("preflight cancelled by user")
-                return@launch
-            } catch (_: com.intellij.openapi.progress.ProcessCanceledException) {
-                log.withContext(operationContext).info("preflight cancelled by user")
-                return@launch
-            } catch (e: OperationCancelledException) {
-                // A cancelled Git read surfaces as OperationCancelledException (the git read
-                // boundary converts it): it is a user cancel, so it must be treated as such,
-                // never recorded as a failed preflight probe.
-                log.withContext(operationContext).info("preflight cancelled by user")
-                return@launch
             } catch (e: Exception) {
+                if (e.isOperationCancellation()) {
+                    // Cancelled Git reads and coroutine/platform cancels are a user cancel,
+                    // never a failed preflight probe.
+                    log.withContext(operationContext).info("preflight cancelled by user")
+                    return@launch
+                }
                 log.withContext(operationContext).logFailure("preflight probe failed", e)
                 uiLater {
                     Notifier.error(

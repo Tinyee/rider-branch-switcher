@@ -5,12 +5,12 @@ import com.intellij.openapi.ui.InputValidator
 import com.intellij.openapi.ui.Messages
 import com.submodule.branchswitcher.Bundle
 import com.submodule.branchswitcher.Notifier
+import com.submodule.branchswitcher.isOperationCancellation
 import com.submodule.branchswitcher.TaskBridge
 import com.submodule.branchswitcher.log.AppLogger
 import com.submodule.branchswitcher.log.logFailure
 import com.submodule.branchswitcher.model.Preset
 import com.submodule.branchswitcher.service.BranchSwitcherService
-import com.submodule.branchswitcher.switch.OperationCancelledException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
@@ -117,15 +117,9 @@ internal class CurrentStatePresetCreator(
                 }
                 CurrentStateProbeResult(mainBranch, submodules, skipped)
             }
-        } catch (_: kotlinx.coroutines.CancellationException) {
-            null
-        } catch (_: com.intellij.openapi.progress.ProcessCanceledException) {
-            null
-        } catch (_: OperationCancelledException) {
-            // A cancelled Git read surfaces as OperationCancelledException (the git read
-            // boundary converts it): it is a user cancel, so no probe-failure warning.
-            null
         } catch (e: Exception) {
+            // A cancelled Git read or platform cancel is a user cancel, so no probe-failure warning.
+            if (e.isOperationCancellation()) return null
             log.logFailure("probe current state failed", e)
             Notifier.warn(project, Bundle.msg("plugin.title"), "${e.javaClass.simpleName}: ${e.message}")
             null

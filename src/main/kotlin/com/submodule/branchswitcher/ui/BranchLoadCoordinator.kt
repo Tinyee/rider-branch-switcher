@@ -118,6 +118,9 @@ internal class BranchLoadCoordinator(
                     log,
                     // A single failure in the sweep must not abort the remaining submodules.
                     continueOnFetchFailure = true,
+                    // A cancelled Git read stays a failure result for the sweep so the
+                    // caller's in-flight flag is always released by onResult.
+                    normalizeCancellation = false,
                 )
                 if (branches == null) failedPaths += registration.path else succeeded[registration.path] = branches
             }

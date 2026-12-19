@@ -4,9 +4,9 @@ import com.submodule.branchswitcher.git.GitFailureKind
 import com.submodule.branchswitcher.git.GitQueryException
 import com.submodule.branchswitcher.git.GitWorkflowClient
 import com.submodule.branchswitcher.git.PresetDiscoveryGitClient
+import com.submodule.branchswitcher.isOperationCancellation
 import com.submodule.branchswitcher.log.AppLogger
 import com.submodule.branchswitcher.log.logFailure
-import com.submodule.branchswitcher.switch.OperationCancelledException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -57,6 +57,7 @@ internal suspend fun refreshSubmoduleUnion(
     cache: RemoteBranchCache?,
     log: AppLogger,
     continueOnFetchFailure: Boolean,
+    normalizeCancellation: Boolean = true,
 ): List<String>? {
     val git = File(dir, ".git").exists()
     if (git) {
@@ -76,16 +77,13 @@ internal suspend fun refreshSubmoduleUnion(
                 reportFetchFailure { fetched.diagnostic() }
                 if (!continueOnFetchFailure) return null
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: OperationCancelledException) {
-            throw e
         } catch (e: Exception) {
+            if (e.isDiscoveryCancellation()) e.rethrowDiscoveryCancellation(normalizeCancellation)
             reportFetchFailure { e.message ?: e.javaClass.simpleName }
             if (!continueOnFetchFailure) return null
         }
     }
-    return listSubmoduleUnion(client, dir, submodule, cache, log)
+    return listSubmoduleUnion(client, dir, submodule, cache, log, normalizeCancellation)
 }
 
 /**
@@ -100,6 +98,7 @@ private suspend fun listSubmoduleUnion(
     submodule: SubmoduleSource,
     cache: RemoteBranchCache?,
     log: AppLogger,
+    normalizeCancellation: Boolean,
 ): List<String>? {
     val git = File(dir, ".git").exists()
 
@@ -112,14 +111,8 @@ private suspend fun listSubmoduleUnion(
             remote = client.listRemoteHeads(submodule.gitRoot, url)
             remoteOk = true
             cache?.put(url, remote)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: OperationCancelledException) {
-            throw e
-        } catch (e: GitQueryException) {
-            if (e.result.failureKind == GitFailureKind.CANCELLED) throw e
-            log.warn("ls-remote failed for ${submodule.path}", e)
         } catch (e: Exception) {
+            if (e.isDiscoveryCancellation()) e.rethrowDiscoveryCancellation(normalizeCancellation)
             log.warn("ls-remote failed for ${submodule.path}", e)
         }
     }
@@ -130,14 +123,8 @@ private suspend fun listSubmoduleUnion(
         try {
             local = client.listAllBranches(dir)
             localOk = true
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: OperationCancelledException) {
-            throw e
-        } catch (e: GitQueryException) {
-            if (e.result.failureKind == GitFailureKind.CANCELLED) throw e
-            log.warn("list branches failed for ${dir.name}", e)
         } catch (e: Exception) {
+            if (e.isDiscoveryCancellation()) e.rethrowDiscoveryCancellation(normalizeCancellation)
             log.warn("list branches failed for ${dir.name}", e)
         }
     }
@@ -180,21 +167,10 @@ internal suspend fun discoverBranchChoices(
         // submodule row unions local refs with ls-remote heads and re-sorts the union.
         val branches = if (target.submodule == null) local else dedupSortedUnion(local, remote)
         BranchComboLoadResult(selectedBranch, branches)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: OperationCancelledException) {
-        // A cancelled Git read surfaces as OperationCancelledException (not the JDK type);
-        // the enclosing launch only treats a coroutine CancellationException as a cancel, so
-        // convert here (carrying the cause) rather than letting a custom exception be
-        // recorded as a load failure by the completion handler.
-        throw CancellationException("branch discovery cancelled").apply { initCause(e) }
-    } catch (e: GitQueryException) {
-        if (e.result.failureKind == GitFailureKind.CANCELLED) {
-            throw CancellationException("branch discovery cancelled").apply { initCause(e) }
-        }
-        log.warn("loadBranches failed for ${target.dir.name}", e)
-        BranchComboLoadResult(target.current, emptyList(), succeeded = false)
     } catch (e: Exception) {
+        // The enclosing launch only recognizes a coroutine CancellationException as a
+        // cancel, so normalize every cancellation shape before it reaches the caller.
+        if (e.isDiscoveryCancellation()) throw e.asCancellation()
         log.logFailure("loadBranches failed for ${target.dir.name}", e)
         BranchComboLoadResult(target.current, emptyList(), succeeded = false)
     }
@@ -218,15 +194,8 @@ private suspend fun discoverRemoteHeads(
     cache?.get(url)?.let { return it }
     return try {
         client.listRemoteHeads(submodule.gitRoot, url).also { cache?.put(url, it) }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: OperationCancelledException) {
-        throw e
-    } catch (e: GitQueryException) {
-        if (e.result.failureKind == GitFailureKind.CANCELLED) throw e
-        log.warn("ls-remote failed for ${submodule.path}", e)
-        emptyList()
     } catch (e: Exception) {
+        if (e.isDiscoveryCancellation()) throw e.asCancellation()
         log.warn("ls-remote failed for ${submodule.path}", e)
         emptyList()
     }
@@ -242,3 +211,14 @@ internal data class BranchComboLoadResult(
     /** False when discovery failed or was superseded; callers may reset retry state. */
     val succeeded: Boolean = true,
 )
+
+private fun Throwable.isDiscoveryCancellation(): Boolean =
+    isOperationCancellation() ||
+        (this is GitQueryException && result.failureKind == GitFailureKind.CANCELLED)
+
+private fun Throwable.asCancellation(): CancellationException =
+    this as? CancellationException
+        ?: CancellationException("branch discovery cancelled").apply { initCause(this@asCancellation) }
+
+private fun Throwable.rethrowDiscoveryCancellation(normalize: Boolean): Nothing =
+    throw if (normalize) asCancellation() else this

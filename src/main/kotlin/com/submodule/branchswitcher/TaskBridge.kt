@@ -97,7 +97,6 @@ object TaskBridge {
         block: (ProgressIndicator) -> Unit,
     ) {
         suspendCancellableCoroutine<Unit> { cont ->
-            val cancelled = AtomicBoolean(false)
             val cancelCallbackInvoked = AtomicBoolean(false)
             val finishCallbackInvoked = AtomicBoolean(false)
             val continuationCompleted = AtomicBoolean(false)
@@ -137,7 +136,6 @@ object TaskBridge {
             }
 
             cont.invokeOnCancellation {
-                cancelled.set(true)
                 invokeCancelCallback()
                 indicatorRef.get()?.cancel()
             }
@@ -149,19 +147,16 @@ object TaskBridge {
                     canBeCancelled = canBeCancelled,
                     onRun = { indicator ->
                         indicatorRef.set(indicator)
-                        if (cancelled.get()) return@run
+                        if (cancelCallbackInvoked.get()) return@run
                         try {
                             block(indicator)
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            cancelled.set(true)
-                            invokeCancelCallback()
-                            indicator.cancel()
-                        } catch (_: com.intellij.openapi.progress.ProcessCanceledException) {
-                            cancelled.set(true)
-                            invokeCancelCallback()
-                            indicator.cancel()
                         } catch (e: Exception) {
-                            blockFailure.compareAndSet(null, e)
+                            if (e.isOperationCancellation()) {
+                                invokeCancelCallback()
+                                indicator.cancel()
+                            } else {
+                                blockFailure.compareAndSet(null, e)
+                            }
                         } catch (t: Throwable) {
                             // A non-Exception Throwable must never masquerade as success:
                             // record it and rethrow so the task framework reports the
@@ -172,7 +167,7 @@ object TaskBridge {
                     },
                     onFinished = {
                         invokeFinishCallback()
-                        if (cancelled.get()) {
+                        if (cancelCallbackInvoked.get()) {
                             cancelContinuation()
                         } else {
                             val failure = blockFailure.get()
@@ -180,7 +175,6 @@ object TaskBridge {
                         }
                     },
                     onCancel = {
-                        cancelled.set(true)
                         invokeCancelCallback()
                         indicatorRef.get()?.cancel()
                     },

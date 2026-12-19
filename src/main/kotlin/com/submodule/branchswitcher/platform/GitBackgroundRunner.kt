@@ -2,63 +2,37 @@ package com.submodule.branchswitcher.platform
 
 import com.intellij.openapi.project.Project
 import com.submodule.branchswitcher.TaskBridge
+import com.submodule.branchswitcher.isOperationCancellation
 import com.submodule.branchswitcher.git.GitOperationProvider
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.operation.GitOperationResult
 import com.submodule.branchswitcher.operation.GitOperationRunner
 import com.submodule.branchswitcher.operation.OperationProgress
-import com.submodule.branchswitcher.switch.OperationCancelledException
-import kotlinx.coroutines.CancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-/**
- * Platform task outcome that preserves a value completed just before
- * cancellation, when one exists.
- */
+/** Completion value kept distinct from "not completed yet", including for nullable T. */
 private data class CompletedValue<T>(val value: T)
 
-private sealed interface GitTaskState<out T> {
-    data object Running : GitTaskState<Nothing>
-    data class Completed<T>(val result: CompletedValue<T>) : GitTaskState<T>
-    data class Cancelled<T>(val result: CompletedValue<T>?) : GitTaskState<T>
-}
-
-/** Atomically combines task completion and cancellation callbacks into one outcome. */
+/** Combines task completion and cancellation callbacks, preserving a value completed under cancel. */
 internal class GitTaskOutcome<T> {
-    private val state = AtomicReference<GitTaskState<T>>(GitTaskState.Running)
+    private val completed = AtomicReference<CompletedValue<T>?>(null)
+    private val cancelled = AtomicBoolean(false)
 
     fun recordCompletion(value: T) {
-        val completed = CompletedValue(value)
-        update { current ->
-            when (current) {
-                GitTaskState.Running -> GitTaskState.Completed(completed)
-                is GitTaskState.Completed -> current
-                is GitTaskState.Cancelled -> GitTaskState.Cancelled(completed)
-            }
-        }
+        completed.set(CompletedValue(value))
     }
 
     fun recordCancellation() {
-        update { current ->
-            when (current) {
-                GitTaskState.Running -> GitTaskState.Cancelled(null)
-                is GitTaskState.Completed -> GitTaskState.Cancelled(current.result)
-                is GitTaskState.Cancelled -> current
-            }
-        }
+        cancelled.set(true)
     }
 
-    fun result(): GitOperationResult<T> = when (val current = state.get()) {
-        GitTaskState.Running -> GitOperationResult.Cancelled()
-        is GitTaskState.Completed -> GitOperationResult.Completed(current.result.value)
-        is GitTaskState.Cancelled -> GitOperationResult.Cancelled(current.result?.value)
-    }
-
-    private inline fun update(transform: (GitTaskState<T>) -> GitTaskState<T>) {
-        while (true) {
-            val current = state.get()
-            val updated = transform(current)
-            if (current === updated || state.compareAndSet(current, updated)) return
+    fun result(): GitOperationResult<T> {
+        val completion = completed.get()
+        return when {
+            cancelled.get() -> GitOperationResult.Cancelled(completion?.value)
+            completion != null -> GitOperationResult.Completed(completion.value)
+            else -> GitOperationResult.Cancelled()
         }
     }
 }
@@ -90,14 +64,8 @@ class GitBackgroundRunner(
     ): GitOperationResult<T> {
         val operation = try {
             openOperation()
-        } catch (_: CancellationException) {
-            return GitOperationResult.Cancelled()
-        } catch (_: com.intellij.openapi.progress.ProcessCanceledException) {
-            return GitOperationResult.Cancelled()
-        } catch (_: OperationCancelledException) {
-            return GitOperationResult.Cancelled()
         } catch (e: RuntimeException) {
-            return GitOperationResult.Failed(e)
+            return if (e.isOperationCancellation()) GitOperationResult.Cancelled() else GitOperationResult.Failed(e)
         }
         val outcome = GitTaskOutcome<T>()
         return try {
@@ -116,16 +84,11 @@ class GitBackgroundRunner(
                 onFinished = null,
             )
             outcome.result()
-        } catch (_: CancellationException) {
-            outcome.recordCancellation()
-            outcome.result()
-        } catch (_: com.intellij.openapi.progress.ProcessCanceledException) {
-            outcome.recordCancellation()
-            outcome.result()
-        } catch (_: OperationCancelledException) {
-            outcome.recordCancellation()
-            outcome.result()
         } catch (e: RuntimeException) {
+            if (e.isOperationCancellation()) {
+                outcome.recordCancellation()
+                return outcome.result()
+            }
             // The block may have completed and recorded its value before the task
             // infrastructure threw (e.g. a rejected background task). Discarding that
             // value as Failed would drop a recorded checkpoint and orphan any stashes
