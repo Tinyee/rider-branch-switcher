@@ -153,6 +153,9 @@ internal class GitProcessRunner(
         }
 
         val observedDescendants = linkedMapOf<Long, ProcessHandle>()
+        fun finish(result: GitResult, stopped: Boolean) =
+            completedOutcome(result, stopped, process, observedDescendants)
+
         val wait = try {
             awaitProcessExit(
                 process,
@@ -169,11 +172,9 @@ internal class GitProcessRunner(
             // error outcomes. Releasing synchronously here would leak the permit for an
             // unstoppable process, deadlocking the pool after a few such failures.
             val termination = terminateProcess(process, observedDescendants)
-            return completedOutcome(
+            return finish(
                 GitResult(commandLabel, -1, "", "process probe failed: ${error.javaClass.name}: ${error.message}"),
                 termination.resourcesStopped,
-                process,
-                observedDescendants,
             )
         }
         val exitCode = wait.exitCode
@@ -201,37 +202,17 @@ internal class GitProcessRunner(
         interrupted = interrupted || stdout.interrupted || stderr.interrupted
         if (interrupted) {
             Thread.currentThread().interrupt()
-            return completedOutcome(
-                GitResult(commandLabel, -1, "", GIT_STDERR_INTERRUPTED),
-                resourcesStopped,
-                process,
-                observedDescendants,
-            )
+            return finish(GitResult(commandLabel, -1, "", GIT_STDERR_INTERRUPTED), resourcesStopped)
         }
         if (terminationReason != null) {
-            return completedOutcome(
-                GitResult(commandLabel, -1, "", terminationReason),
-                resourcesStopped,
-                process,
-                observedDescendants,
-            )
+            return finish(GitResult(commandLabel, -1, "", terminationReason), resourcesStopped)
         }
         val captureFailure = stdout.failure ?: stderr.failure
         if (captureFailure != null) {
-            return completedOutcome(
-                GitResult(commandLabel, -1, "", captureFailure),
-                resourcesStopped,
-                process,
-                observedDescendants,
-            )
+            return finish(GitResult(commandLabel, -1, "", captureFailure), resourcesStopped)
         }
         if (stdout.capture.truncated) {
-            return completedOutcome(
-                GitResult(commandLabel, -1, "", stdoutLimitMessage()),
-                resourcesStopped,
-                process,
-                observedDescendants,
-            )
+            return finish(GitResult(commandLabel, -1, "", stdoutLimitMessage()), resourcesStopped)
         }
         val stderrText = if (stderr.capture.truncated) {
             "[stderr truncated; showing last $GIT_STDERR_TAIL_BYTES bytes]\n${stderr.capture.text}"
@@ -246,11 +227,9 @@ internal class GitProcessRunner(
         // or "trailing.txt "), while the CR/LF that ends a line is always command noise.
         // NUL is never trimmed — a NUL-delimited raw path (ls-files -z / ls-tree -z) that
         // itself ends in whitespace must survive byte-for-byte.
-        return completedOutcome(
+        return finish(
             GitResult(commandLabel, exitCode, stdout.capture.text.trimEnd('\r', '\n'), stderrText.trim()),
             resourcesStopped,
-            process,
-            observedDescendants,
         )
     }
 
@@ -459,31 +438,29 @@ internal class GitProcessRunner(
                 // Graceful first: SIGTERM lets a git write process remove its own
                 // index.lock before exiting. Wait for the whole observed tree; a
                 // parent exiting does not mean a nested git writer has stopped.
-                descendants.asReversed().forEach { descendant -> signalDescendant(descendant, graceful = true) }
-                signalProcess(process, graceful = true)
+                signalTree(process, descendants, graceful = true)
                 val gracefulExit = waitForTree(process, descendants, TERMINATION_GRACE_MILLIS)
                 interrupted = gracefulExit.interrupted
-                if (!gracefulExit.stopped) {
-                    descendants.asReversed().forEach { descendant -> signalDescendant(descendant, graceful = false) }
-                    signalProcess(process, graceful = false)
-                    val hardExit = waitForTree(process, descendants, TERMINATION_HARD_WAIT_MILLIS)
-                    interrupted = interrupted || hardExit.interrupted
+                if (gracefulExit.stopped) {
+                    return ProcessTermination(interrupted, resourcesStopped = true)
                 }
-            } else {
-                // Process.destroy() is a hard TerminateProcess-style operation on
-                // Windows, not a cooperative SIGTERM. Do not burn a fake grace
-                // window or describe the action as graceful.
-                descendants.asReversed().forEach { descendant -> signalDescendant(descendant, graceful = false) }
-                signalProcess(process, graceful = false)
-                val hardExit = waitForTree(process, descendants, TERMINATION_HARD_WAIT_MILLIS)
-                interrupted = hardExit.interrupted
             }
+            // On Windows destroy() is already forced; skip the grace window and
+            // go straight to the hard phase below.
+            signalTree(process, descendants, graceful = false)
+            val hardExit = waitForTree(process, descendants, TERMINATION_HARD_WAIT_MILLIS)
+            interrupted = interrupted || hardExit.interrupted
         } finally {
             closeProcessStreams(process)
         }
         val parentStopped = !isProcessAlive(process)
         val descendantsStopped = descendants.none(::isAlive)
         return ProcessTermination(interrupted, parentStopped && descendantsStopped)
+    }
+
+    private fun signalTree(process: Process, descendants: List<ProcessHandle>, graceful: Boolean) {
+        descendants.asReversed().forEach { descendant -> signalDescendant(descendant, graceful) }
+        signalProcess(process, graceful)
     }
 
     private fun waitForTree(
