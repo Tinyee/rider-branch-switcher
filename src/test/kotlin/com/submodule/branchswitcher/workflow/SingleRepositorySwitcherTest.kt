@@ -1,5 +1,6 @@
 package com.submodule.branchswitcher.workflow
 
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationProvider
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.git.GitResult
@@ -22,7 +23,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.lang.reflect.Proxy
 
 class SingleRepositorySwitcherTest {
 
@@ -292,11 +292,7 @@ class SingleRepositorySwitcherTest {
         }
 
         private fun newOperation(): GitOperationSession {
-            return Proxy.newProxyInstance(
-                GitOperationSession::class.java.classLoader,
-                arrayOf(GitOperationSession::class.java),
-            ) { _, method, arguments ->
-                fun workDir() = arguments!!.first() as java.io.File
+            return object : FakeGitOperationSession() {
                 // Simulates the git-layer index-mutation funnel: the pre-mutation check lets
                 // the first query pass (lockAppearsAfterGate), the funnel's immediate re-check
                 // before the write sees the lock and throws.
@@ -308,31 +304,43 @@ class SingleRepositorySwitcherTest {
                         else -> indexLockPath
                     }
                 }
-                when (method.name) {
-                    "close", "cancel" -> null
-                    "registeredSubmodules" -> (registeredPaths ?: setOf("module")).map { path ->
+
+                override fun close() = Unit
+
+                override fun cancel() = Unit
+
+                override fun registeredSubmodules(gitRoot: java.io.File): List<SubmoduleRegistration> =
+                    (registeredPaths ?: setOf("module")).map { path ->
                         SubmoduleRegistration(path, path.substringAfterLast('/'), ".")
                     }
-                    "repositoryIdentity" -> identity ?: defaultIdentity(workDir())
-                    "isGitRepo" -> true
-                    "isDirty" -> dirty
-                    "currentBranch" -> branch
-                    "indexLockFile" -> currentLock()
-                    "localBranchExists" -> localBranchExists
-                    "remoteBranchExists" -> remoteBranchExists
-                    "checkoutExisting" -> {
-                        currentLock()?.let { throw IndexLockBlockedException(workDir(), it) }
-                        checkoutExistingCount++
-                        checkoutResult
-                    }
-                    "checkoutFromRemote" -> {
-                        currentLock()?.let { throw IndexLockBlockedException(workDir(), it) }
-                        checkoutRemoteCount++
-                        checkoutResult
-                    }
-                    else -> defaultValue(method.returnType)
+
+                override fun repositoryIdentity(workDir: java.io.File): RepositoryIdentity =
+                    identity ?: defaultIdentity(workDir)
+
+                override fun isGitRepo(workDir: java.io.File): Boolean = true
+
+                override fun isDirty(workDir: java.io.File): Boolean = dirty
+
+                override fun currentBranch(workDir: java.io.File): String = branch
+
+                override fun indexLockFile(workDir: java.io.File): String? = currentLock()
+
+                override fun localBranchExists(workDir: java.io.File, branch: String): Boolean = localBranchExists
+
+                override fun remoteBranchExists(workDir: java.io.File, branch: String): Boolean = remoteBranchExists
+
+                override fun checkoutExisting(workDir: java.io.File, branch: String): GitResult {
+                    currentLock()?.let { throw IndexLockBlockedException(workDir, it) }
+                    checkoutExistingCount++
+                    return checkoutResult
                 }
-            } as GitOperationSession
+
+                override fun checkoutFromRemote(workDir: java.io.File, branch: String): GitResult {
+                    currentLock()?.let { throw IndexLockBlockedException(workDir, it) }
+                    checkoutRemoteCount++
+                    return checkoutResult
+                }
+            }
         }
 
         private fun defaultIdentity(workDir: java.io.File): RepositoryIdentity =
@@ -346,14 +354,4 @@ class SingleRepositorySwitcherTest {
             }
     }
 
-    companion object {
-        private fun defaultValue(type: Class<*>): Any? = when (type) {
-            java.lang.Boolean.TYPE -> false
-            java.lang.Integer.TYPE -> 0
-            java.lang.Long.TYPE -> 0L
-            java.lang.Double.TYPE -> 0.0
-            List::class.java -> emptyList<Any>()
-            else -> null
-        }
-    }
 }

@@ -1,5 +1,6 @@
 package com.submodule.branchswitcher.ui
 
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.log.createStringAppender
 import com.submodule.branchswitcher.model.Preset
@@ -10,7 +11,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.lang.reflect.Proxy
 import java.nio.file.Paths
 import javax.swing.JButton
 import javax.swing.JComboBox
@@ -214,19 +214,5 @@ class PresetEditorInvalidDraftTest {
         combo.editor.editorComponent as JTextField
 
     private fun gitOperation(): GitOperationSession =
-        Proxy.newProxyInstance(
-            GitOperationSession::class.java.classLoader,
-            arrayOf(GitOperationSession::class.java),
-        ) { _, method, _ ->
-            when (method.name) {
-                "cancel" -> Unit
-                "close" -> Unit
-                else -> when (method.returnType) {
-                    Boolean::class.javaPrimitiveType -> false
-                    Int::class.javaPrimitiveType -> 0
-                    List::class.java -> emptyList<String>()
-                    else -> null
-                }
-            }
-        } as GitOperationSession
+        FakeGitOperationSession()
 }

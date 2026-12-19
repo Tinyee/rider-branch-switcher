@@ -1,8 +1,7 @@
 package com.submodule.branchswitcher.ui
 
-import com.submodule.branchswitcher.git.GitOperationSession
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitResult
-import com.submodule.branchswitcher.git.PresetDiscoveryGitClient
 import com.submodule.branchswitcher.log.createStringAppender
 import com.submodule.branchswitcher.model.Preset
 import kotlinx.coroutines.CancellationException
@@ -15,7 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.awt.Component
 import java.awt.Container
-import java.lang.reflect.Proxy
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.util.concurrent.CountDownLatch
@@ -106,7 +105,12 @@ class SubmoduleRowManagerTest {
         // the next expand retries the failed row even though the main repo loaded.
         val root = Files.createTempDirectory("submodule-row-retry")
         Files.createDirectories(root.resolve("SubA").resolve(".git"))
-        val body = JPanel().apply { add(JPanel()) }
+        val body = JPanel().apply {
+            add(JPanel())
+            // A visible editor's combo is displayable; a successful load must apply there
+            // for the row to count as ready (see BranchLoadState.LOADED).
+            addNotify()
+        }
         var listCalls = 0
         var uiCount = 0
         val firstLoadDone = CountDownLatch(1)
@@ -114,13 +118,12 @@ class SubmoduleRowManagerTest {
         val manager = SubmoduleRowManager(
             gitRoot = root,
             branchLoads = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
-                gitOperation { methodName ->
-                    if (methodName == "listAllBranches") {
+                object : FakeGitOperationSession() {
+                    override fun listAllBranches(workDir: File): List<String> {
                         listCalls++
                         if (listCalls == 1) error("git temporarily unavailable")
-                        listOf("dev")
+                        return listOf("dev")
                     }
-                    null
                 }
             },
             body = body,
@@ -138,7 +141,11 @@ class SubmoduleRowManagerTest {
         manager.addSubmoduleFromMenu("SubA")
         assertTrue("first load should finish", firstLoadDone.await(loadCompletionTimeoutSeconds, TimeUnit.SECONDS))
         val row = requireNotNull(manager.subRows["SubA"])
-        assertFalse("failed load must reset row.loaded so a re-expand retries", row.loaded)
+        assertEquals(
+            "failed load must leave the row retryable",
+            BranchLoadState.FAILED,
+            row.state,
+        )
         assertTrue("failed row must leave the manager with unloaded rows", manager.hasUnloadedRows())
         assertEquals(0, manager.loadingCount)
 
@@ -156,13 +163,16 @@ class SubmoduleRowManagerTest {
         val started = CountDownLatch(1)
         val finished = CountDownLatch(1)
         val cancelled = AtomicBoolean(false)
-        val operation = gitOperation(onCancel = { cancelled.set(true) }) { methodName ->
-            if (methodName == "listAllBranches") {
+        val operation = object : FakeGitOperationSession() {
+            override fun listAllBranches(workDir: File): List<String> {
                 started.countDown()
                 while (!cancelled.get()) Thread.sleep(10)
                 throw CancellationException("row removed")
             }
-            null
+
+            override fun cancel() {
+                cancelled.set(true)
+            }
         }
         val manager = SubmoduleRowManager(
             gitRoot = root,
@@ -190,6 +200,48 @@ class SubmoduleRowManagerTest {
         assertEquals(0, manager.loadingCount)
     }
 
+    @Test
+    fun `row state stays loading until its branch list arrives`() {
+        val root = Files.createTempDirectory("row-loading-state")
+        Files.createDirectories(root.resolve("SubA").resolve(".git"))
+        val body = JPanel()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val manager = SubmoduleRowManager(
+            gitRoot = root,
+            branchLoads = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
+                object : FakeGitOperationSession() {
+                    override fun listAllBranches(workDir: File): List<String> {
+                        started.countDown()
+                        release.await(loadCompletionTimeoutSeconds, TimeUnit.SECONDS)
+                        return listOf("main", "dev")
+                    }
+                }
+            },
+            body = body,
+            log = createStringAppender {},
+            onDirty = {},
+            scheduleUi = { it() },
+        )
+        val row = manager.buildSubRow("SubA", "dev")
+        body.add(row.panel)
+        body.addNotify()
+        manager.onFirstExpand()
+
+        manager.loadAllBranches(Preset("Work", "main", mapOf("SubA" to "dev")))
+        assertTrue("load should start", started.await(loadCompletionTimeoutSeconds, TimeUnit.SECONDS))
+        assertEquals("the state must not claim ready before discovery answers", BranchLoadState.LOADING, row.state)
+        assertFalse("an in-flight load is already accounted for", manager.hasUnloadedRows())
+
+        release.countDown()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(loadCompletionTimeoutSeconds)
+        while (row.state != BranchLoadState.LOADED && System.nanoTime() < deadline) Thread.sleep(5)
+
+        assertEquals(BranchLoadState.LOADED, row.state)
+        assertEquals(0, manager.loadingCount)
+        assertEquals(setOf("main", "dev"), comboOfferedBranches(row.combo).toSet())
+    }
+
     private fun awaitZeroLoading(manager: SubmoduleRowManager) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(loadCompletionTimeoutSeconds)
         while (manager.loadingCount > 0 && System.nanoTime() < deadline) Thread.sleep(1)
@@ -206,12 +258,13 @@ class SubmoduleRowManagerTest {
         val manager = SubmoduleRowManager(
             gitRoot = root,
             branchLoads = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
-                gitOperation { methodName ->
-                    when (methodName) {
-                        "fetch" -> { fetchCalls++; GitResult("fetch", 0, "", "") }
-                        "listAllBranches" -> listOf("new-1")
-                        else -> null
+                object : FakeGitOperationSession() {
+                    override fun fetch(workDir: File): GitResult {
+                        fetchCalls++
+                        return GitResult("fetch", 0, "", "")
                     }
+
+                    override fun listAllBranches(workDir: File): List<String> = listOf("new-1")
                 }
             },
             body = body,
@@ -222,7 +275,7 @@ class SubmoduleRowManagerTest {
         val row = manager.buildSubRow("SubA", "dev")
         body.add(row.panel)
         body.addNotify()
-        row.loaded = true
+        row.state = BranchLoadState.LOADED
         manager.onFirstExpand()
 
         manager.refreshSubmoduleRow("SubA")
@@ -233,7 +286,10 @@ class SubmoduleRowManagerTest {
         val all = comboOfferedBranches(requireNotNull(manager.subRows["SubA"]).combo)
         assertTrue("refreshed list must include the remote branch", all.contains("new-1"))
         assertEquals("dev", requireNotNull(manager.subRows["SubA"]).combo.selectedItem)
-        assertTrue("refreshed row stays loaded", requireNotNull(manager.subRows["SubA"]).loaded)
+        assertEquals(
+            BranchLoadState.LOADED,
+            requireNotNull(manager.subRows["SubA"]).state,
+        )
     }
 
     @Test
@@ -246,13 +302,18 @@ class SubmoduleRowManagerTest {
         val manager = SubmoduleRowManager(
             gitRoot = root,
             branchLoads = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
-                gitOperation { methodName ->
-                    when (methodName) {
-                        "fetch" -> { fetchCalls++; GitResult("fetch", 0, "", "") }
-                        "listRemoteHeads" -> { lsCalls++; listOf("develop", "release") }
-                        "listAllBranches" -> emptyList<String>()
-                        else -> null
+                object : FakeGitOperationSession() {
+                    override fun fetch(workDir: File): GitResult {
+                        fetchCalls++
+                        return GitResult("fetch", 0, "", "")
                     }
+
+                    override fun listRemoteHeads(workDir: File, url: String): List<String> {
+                        lsCalls++
+                        return listOf("develop", "release")
+                    }
+
+                    override fun listAllBranches(workDir: File): List<String> = emptyList()
                 }
             },
             body = body,
@@ -264,7 +325,7 @@ class SubmoduleRowManagerTest {
         manager.setPathUrls(mapOf("SubA" to "https://example.com/repo.git"))
         val row = manager.buildSubRow("SubA", "")
         body.add(row.panel); body.addNotify()
-        row.loaded = true
+        row.state = BranchLoadState.LOADED
         manager.onFirstExpand()
 
         manager.refreshSubmoduleRow("SubA")
@@ -287,13 +348,19 @@ class SubmoduleRowManagerTest {
         val manager = SubmoduleRowManager(
             gitRoot = root,
             branchLoads = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
-                gitOperation { methodName ->
-                    when (methodName) {
-                        "fetch" -> { fetchCalls++; GitResult("fetch", 0, "", "") }
-                        "listRemoteHeads" -> { lsCalls++; listOf("develop", "release") }
-                        "listAllBranches" -> listOf("main", "feature/x")
-                        else -> null
+                object : FakeGitOperationSession() {
+                    override fun fetch(workDir: File): GitResult {
+                        fetchCalls++
+                        return GitResult("fetch", 0, "", "")
                     }
+
+                    override fun listRemoteHeads(workDir: File, url: String): List<String> {
+                        lsCalls++
+                        return listOf("develop", "release")
+                    }
+
+                    override fun listAllBranches(workDir: File): List<String> =
+                        listOf("main", "feature/x")
                 }
             },
             body = body,
@@ -306,7 +373,7 @@ class SubmoduleRowManagerTest {
         val row = manager.buildSubRow("SubA", "main")
         body.add(row.panel)
         body.addNotify()
-        row.loaded = true
+        row.state = BranchLoadState.LOADED
         manager.onFirstExpand()
 
         manager.refreshSubmoduleRow("SubA")
@@ -321,7 +388,10 @@ class SubmoduleRowManagerTest {
             all.containsAll(listOf("main", "feature/x", "develop", "release")),
         )
         assertEquals("main", requireNotNull(manager.subRows["SubA"]).combo.selectedItem)
-        assertTrue("refreshed row stays loaded", requireNotNull(manager.subRows["SubA"]).loaded)
+        assertEquals(
+            BranchLoadState.LOADED,
+            requireNotNull(manager.subRows["SubA"]).state,
+        )
     }
 
     @Test
@@ -334,12 +404,13 @@ class SubmoduleRowManagerTest {
         val manager = SubmoduleRowManager(
             gitRoot = root,
             branchLoads = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
-                gitOperation { methodName ->
-                    when (methodName) {
-                        "fetch" -> { fetchCalls++; GitResult("fetch", 1, "", "offline") }
-                        "listAllBranches" -> listOf("old-a", "old-b")
-                        else -> null
+                object : FakeGitOperationSession() {
+                    override fun fetch(workDir: File): GitResult {
+                        fetchCalls++
+                        return GitResult("fetch", 1, "", "offline")
                     }
+
+                    override fun listAllBranches(workDir: File): List<String> = listOf("old-a", "old-b")
                 }
             },
             body = body,
@@ -352,7 +423,7 @@ class SubmoduleRowManagerTest {
         val row = manager.buildSubRow("SubA", "old-a")
         body.add(row.panel)
         body.addNotify()
-        row.loaded = true
+        row.state = BranchLoadState.LOADED
         setComboOfferedBranches(row.combo, listOf("old-a", "old-b"))
         manager.onFirstExpand()
 
@@ -375,11 +446,9 @@ class SubmoduleRowManagerTest {
         val manager = SubmoduleRowManager(
             gitRoot = root,
             branchLoads = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
-                gitOperation { methodName ->
-                    when (methodName) {
-                        "listRemoteHeads" -> listOf("develop", "jade/develop")
-                        else -> null
-                    }
+                object : FakeGitOperationSession() {
+                    override fun listRemoteHeads(workDir: File, url: String): List<String> =
+                        listOf("develop", "jade/develop")
                 }
             },
             body = body,
@@ -413,11 +482,9 @@ class SubmoduleRowManagerTest {
         val manager = SubmoduleRowManager(
             gitRoot = root,
             branchLoads = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
-                gitOperation { methodName ->
-                    when (methodName) {
-                        "listRemoteHeads" -> listOf("develop", "jade/develop")
-                        else -> null
-                    }
+                object : FakeGitOperationSession() {
+                    override fun listRemoteHeads(workDir: File, url: String): List<String> =
+                        listOf("develop", "jade/develop")
                 }
             },
             body = body,
@@ -461,7 +528,7 @@ class SubmoduleRowManagerTest {
         )
         val loaded = manager.buildSubRow("Loaded", "dev")
         val unloaded = manager.buildSubRow("Unloaded", "main")
-        loaded.loaded = true
+        loaded.state = BranchLoadState.LOADED
 
         val updated = manager.fillRows(
             mapOf(
@@ -490,8 +557,8 @@ class SubmoduleRowManagerTest {
             onDirty = {},
         )
         val row = manager.buildSubRow("SubA", "dev")
-        row.loaded = true
-        // Simulate a first-expand load still in flight: disabled combo on the placeholder.
+        row.state = BranchLoadState.LOADING
+        // A first-expand load still in flight: disabled combo on the placeholder.
         row.combo.model = DefaultComboBoxModel(arrayOf(LOADING_BRANCH))
         row.combo.selectedItem = LOADING_BRANCH
         row.combo.isEnabled = false
@@ -513,35 +580,11 @@ class SubmoduleRowManagerTest {
 
     private fun emptyBranchLoads(): BranchLoadCoordinator =
         BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined)) {
-            gitOperation()
+            FakeGitOperationSession()
         }
 
-    private fun failingCurrentBranchOperation(): GitOperationSession =
-        gitOperation { methodName ->
-            when (methodName) {
-                "currentBranch" -> error("cannot inspect branch")
-                "listAllBranches", "listSubmodulePaths" -> emptyList<String>()
-                else -> null
-            }
+    private fun failingCurrentBranchOperation(): FakeGitOperationSession =
+        object : FakeGitOperationSession() {
+            override fun currentBranch(workDir: File): String? = error("cannot inspect branch")
         }
-
-    private fun gitOperation(
-        onCancel: () -> Unit = {},
-        response: (String) -> Any? = { null },
-    ): GitOperationSession =
-        Proxy.newProxyInstance(
-            GitOperationSession::class.java.classLoader,
-            arrayOf(GitOperationSession::class.java),
-        ) { _, method, _ ->
-            when (method.name) {
-                "cancel" -> onCancel()
-                "close" -> Unit
-                else -> response(method.name) ?: when (method.returnType) {
-                    Boolean::class.javaPrimitiveType -> false
-                    Int::class.javaPrimitiveType -> 0
-                    List::class.java -> emptyList<String>()
-                    else -> null
-                }
-            }
-        } as GitOperationSession
 }

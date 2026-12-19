@@ -21,6 +21,18 @@ import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
+/** Explicit lifecycle of one submodule row's branch list. */
+internal enum class BranchLoadState {
+    /** No branch load has been started yet, or a cancelled load left the row unready. */
+    NOT_LOADED,
+    /** A load is in flight; the combo currently shows the placeholder. */
+    LOADING,
+    /** The load succeeded and its branch list was applied to the combo. */
+    LOADED,
+    /** The last load failed and the row needs another attempt. */
+    FAILED,
+}
+
 /**
  * Manages submodule rows within a [PresetEditor]: build, add, remove, and state sync.
  * Extracted from PresetEditor to keep it focused.
@@ -41,7 +53,7 @@ internal class SubmoduleRowManager(
         val combo: JComboBox<String>,
         val panel: JPanel,
         var deleted: Boolean = false,
-        var loaded: Boolean = false,
+        var state: BranchLoadState = BranchLoadState.NOT_LOADED,
         val statusDot: JLabel,
     )
 
@@ -60,7 +72,7 @@ internal class SubmoduleRowManager(
         for ((path, url) in urls) {
             if (previous[path] == url) continue
             val row = subRows[path] ?: continue
-            if (row.deleted || !row.loaded) continue
+            if (row.deleted || row.state == BranchLoadState.NOT_LOADED || row.state == BranchLoadState.FAILED) continue
             reloadRow(row)
         }
     }
@@ -114,7 +126,7 @@ internal class SubmoduleRowManager(
 
     private fun removeRow(path: String) {
         val row = subRows[path] ?: return
-        if (cancelComboBranchLoad(row.combo)) row.loaded = false
+        if (cancelComboBranchLoad(row.combo)) row.state = BranchLoadState.NOT_LOADED
         row.deleted = true
         row.panel.isVisible = false
         onDirty()
@@ -166,8 +178,9 @@ internal class SubmoduleRowManager(
         if (existing != null && existing.deleted) {
             existing.deleted = false
             existing.panel.isVisible = true
-            if (loadedOnce && !existing.loaded) {
-                existing.loaded = true
+            if (loadedOnce &&
+                (existing.state == BranchLoadState.NOT_LOADED || existing.state == BranchLoadState.FAILED)
+            ) {
                 loadComboBranches(existing.combo, gitRoot.resolve(path).toFile(),
                     comboBranchSelection(existing.combo).orEmpty(), row = existing, submodule = submoduleSource(path))
             }
@@ -180,7 +193,6 @@ internal class SubmoduleRowManager(
         val actionsIndex = body.componentCount - 1
         body.add(row.panel, actionsIndex)
         val dir = gitRoot.resolve(path).toFile()
-        row.loaded = loadedOnce
         loadComboBranches(
             combo = row.combo,
             dir = dir,
@@ -233,8 +245,9 @@ internal class SubmoduleRowManager(
     /** Loads branch combos for all unloaded visible rows. Must be guarded by loadedOnce. */
     fun loadAllBranches(preset: Preset) {
         subRows.values.forEach { row ->
-            if (row.deleted || row.loaded) return@forEach
-            row.loaded = true
+            if (row.deleted || row.state == BranchLoadState.LOADING || row.state == BranchLoadState.LOADED) {
+                return@forEach
+            }
             val dir = gitRoot.resolve(row.path).toFile()
             // [preset] is the caller's live draft ([PresetEditor.loadBranches] passes
             // buildEditedPreset()), so its branches already carry unsaved edits — reading the
@@ -252,11 +265,11 @@ internal class SubmoduleRowManager(
     fun fillRows(branches: Map<String, List<String>>): Int {
         var updated = 0
         subRows.values.forEach { row ->
-            if (row.deleted || !row.loaded) return@forEach
+            if (row.deleted || row.state != BranchLoadState.LOADED) return@forEach
             val list = branches[row.path] ?: return@forEach
-            // A load or refresh still in flight leaves the combo disabled and its selection
-            // on the loading placeholder; leave such a row to its own completion instead of
-            // force-enabling it with the placeholder as the selection.
+            // The state is the primary source of truth, but a load completion that could
+            // not apply (for example a not-displayable combo) must still be left to its
+            // own retry path instead of being force-enabled from the global refresh.
             if (!row.combo.isEnabled || row.combo.selectedItem == LOADING_BRANCH) return@forEach
             // Read through the placeholder-safe accessor so a branch the user typed but has not
             // committed yet is carried into the rebuilt model instead of being dropped for the
@@ -267,7 +280,6 @@ internal class SubmoduleRowManager(
             row.combo.selectedItem = current
             setComboOfferedBranches(row.combo, merged)
             row.combo.isEnabled = true
-            row.loaded = true
             updated++
         }
         return updated
@@ -290,10 +302,19 @@ internal class SubmoduleRowManager(
             combo,
             ComboBranchTarget(dir, current, discoverCurrent, loadChoices, submodule),
             branchLoads, log,
-            onLoadStart = { loadingCount++ },
+            onLoadStart = {
+                loadingCount++
+                if (row != null && loadChoices) row.state = BranchLoadState.LOADING
+            },
             onLoadEnd = { succeeded, superseded ->
                 loadingCount--
-                if (!succeeded && !superseded) row?.loaded = false
+                if (row != null && !superseded) {
+                    row.state = when {
+                        !succeeded -> BranchLoadState.FAILED
+                        loadChoices -> BranchLoadState.LOADED
+                        else -> BranchLoadState.NOT_LOADED
+                    }
+                }
                 onDirty()
             },
             scheduleUi = scheduleUi,
@@ -309,7 +330,6 @@ internal class SubmoduleRowManager(
     private fun reloadRow(row: SubRow) {
         val dir = gitRoot.resolve(row.path).toFile()
         val current = comboBranchSelection(row.combo).orEmpty()
-        row.loaded = true
         loadComboBranches(
             combo = row.combo,
             dir = dir,
@@ -320,14 +340,16 @@ internal class SubmoduleRowManager(
     }
 
     /** True when any visible row is missing its loaded branch list (e.g. a failed load). */
-    fun hasUnloadedRows(): Boolean = subRows.values.any { !it.deleted && !it.loaded }
+    fun hasUnloadedRows(): Boolean = subRows.values.any {
+        !it.deleted && (it.state == BranchLoadState.NOT_LOADED || it.state == BranchLoadState.FAILED)
+    }
 
     /** Cancels branch discovery for rows that are no longer visible. */
     fun cancelBranchLoads(): Boolean {
         var cancelledAny = false
         subRows.values.forEach { row ->
             if (cancelComboBranchLoad(row.combo)) {
-                row.loaded = false
+                row.state = BranchLoadState.NOT_LOADED
                 cancelledAny = true
             }
         }
@@ -368,17 +390,21 @@ internal class SubmoduleRowManager(
 
     private fun refreshRowBranches(row: SubRow, current: String, submodule: SubmoduleSource) {
         cancelComboBranchLoad(row.combo)
-        row.loaded = true
         refreshComboBranches(
             combo = row.combo,
             dir = gitRoot.resolve(row.path).toFile(),
             current = current,
             branchLoads = branchLoads,
             log = log,
-            onLoadStart = { loadingCount++ },
+            onLoadStart = {
+                loadingCount++
+                row.state = BranchLoadState.LOADING
+            },
             onLoadEnd = { succeeded, superseded ->
                 loadingCount--
-                if (!succeeded && !superseded) row.loaded = false
+                if (!superseded) {
+                    row.state = if (succeeded) BranchLoadState.LOADED else BranchLoadState.FAILED
+                }
                 onDirty()
             },
             scheduleUi = scheduleUi,

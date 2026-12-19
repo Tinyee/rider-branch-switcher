@@ -1,5 +1,6 @@
 package com.submodule.branchswitcher.ui
 
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.log.createStringAppender
 import com.submodule.branchswitcher.model.Preset
@@ -9,7 +10,6 @@ import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
-import java.lang.reflect.Proxy
 import java.nio.file.Files
 import javax.swing.JComboBox
 
@@ -112,23 +112,7 @@ class PresetEditorDraftAcrossExpandTest {
     private fun branchCombo(editor: PresetEditor, path: String?): JComboBox<String>? =
         editor.control(PresetEditorControl.BRANCHES, path) as JComboBox<String>?
 
-    /**
-     * A session that never resumes its suspension point, so every discovery stays in flight —
-     * the state a collapse cancels and leaves the placeholder behind for.
-     */
+    /** A typed session whose discovery is never reached during this editor-only test. */
     private fun gitOperation(): GitOperationSession =
-        Proxy.newProxyInstance(
-            GitOperationSession::class.java.classLoader,
-            arrayOf(GitOperationSession::class.java),
-        ) { _, method, _ ->
-            when (method.name) {
-                "cancel", "close" -> Unit
-                else -> when (method.returnType) {
-                    Boolean::class.javaPrimitiveType -> false
-                    Int::class.javaPrimitiveType -> 0
-                    List::class.java -> emptyList<String>()
-                    else -> null
-                }
-            }
-        } as GitOperationSession
+        FakeGitOperationSession()
 }

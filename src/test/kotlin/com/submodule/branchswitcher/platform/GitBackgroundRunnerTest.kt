@@ -3,6 +3,7 @@ package com.submodule.branchswitcher.platform
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.submodule.branchswitcher.TaskBridge
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationProvider
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.operation.GitOperationResult
@@ -69,16 +70,15 @@ class GitBackgroundRunnerTest {
 
         override fun openOperation(): GitOperationSession {
             openCount++
-            return Proxy.newProxyInstance(
-                GitOperationSession::class.java.classLoader,
-                arrayOf(GitOperationSession::class.java),
-            ) { _, method, _ ->
-                when (method.name) {
-                    "cancel" -> cancelCount++
-                    "close" -> closeCount++
+            return object : FakeGitOperationSession() {
+                override fun cancel() {
+                    cancelCount++
                 }
-                defaultValue(method.returnType)
-            } as GitOperationSession
+
+                override fun close() {
+                    closeCount++
+                }
+            }
         }
     }
 

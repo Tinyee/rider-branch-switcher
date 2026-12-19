@@ -1,5 +1,6 @@
 package com.submodule.branchswitcher.ui
 
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.git.GitResult
 import com.submodule.branchswitcher.git.SubmoduleRegistration
@@ -11,7 +12,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -87,15 +87,15 @@ class BranchLoadCoordinatorTest {
         var outcome: SubmoduleRefreshOutcome? = null
         val coordinator = BranchLoadCoordinator(CoroutineScope(Dispatchers.Unconfined), maxConcurrentLoads = 1) {
             refreshOperation(
-                fetch = { dir ->
+                fetchByDir = { dir ->
                     fetchedDirs += dir
                     if (dir == "SubBad") GitResult("fetch", 1, "", "offline") else GitResult("fetch", 0, "", "")
                 },
-                listRemoteHeads = { url ->
+                remoteHeadsByUrl = { url ->
                     listedUrls += url
                     if (url == "https://example.com/SubBad.git") error("remote unavailable") else listOf("remote-$url")
                 },
-                listAllBranches = { dir ->
+                branchesByDir = { dir ->
                     if (dir == "SubBad") error("local unavailable") else listOf("local-$dir")
                 },
             )
@@ -125,51 +125,35 @@ class BranchLoadCoordinatorTest {
         // SubUninit runs after the failing SubBad, so its ls-remote proves continue-on-failure.
     }
 
-    /** Proxy Git session routing `cancel` to a callback; other methods return defaults. */
+    /** Typed Git session routing `cancel` to a callback. */
     private fun branchOperation(
         onCancel: () -> Unit = {},
         load: () -> List<String>,
     ): GitOperationSession =
-        Proxy.newProxyInstance(
-            GitOperationSession::class.java.classLoader,
-            arrayOf(GitOperationSession::class.java),
-        ) { _, method, _ ->
-            when (method.name) {
-                "listAllBranches" -> load()
-                "cancel" -> onCancel()
-                "close" -> Unit
-                else -> when (method.returnType) {
-                    Boolean::class.javaPrimitiveType -> false
-                    Int::class.javaPrimitiveType -> 0
-                    List::class.java -> emptyList<String>()
-                    else -> null
-                }
-            }
-        } as GitOperationSession
+        object : FakeGitOperationSession() {
+            override fun listAllBranches(workDir: File): List<String> = load()
 
-    /** Proxy Git session routing refresh queries (`fetch`/`listRemoteHeads`/`listAllBranches`) by dir/url. */
+            override fun cancel() = onCancel()
+
+            override fun close() = Unit
+        }
+
+    /** Typed Git session routing refresh queries (`fetch`/`listRemoteHeads`/`listAllBranches`) by dir/url. */
     private fun refreshOperation(
         onCancel: () -> Unit = {},
-        fetch: (String) -> GitResult = { GitResult("fetch", 0, "", "") },
-        listRemoteHeads: (String) -> List<String> = { emptyList() },
-        listAllBranches: (String) -> List<String> = { emptyList() },
+        fetchByDir: (String) -> GitResult = { GitResult("fetch", 0, "", "") },
+        remoteHeadsByUrl: (String) -> List<String> = { emptyList() },
+        branchesByDir: (String) -> List<String> = { emptyList() },
     ): GitOperationSession =
-        Proxy.newProxyInstance(
-            GitOperationSession::class.java.classLoader,
-            arrayOf(GitOperationSession::class.java),
-        ) { _, method, args ->
-            when (method.name) {
-                "fetch" -> fetch((args?.get(0) as File).name)
-                "listRemoteHeads" -> listRemoteHeads(args?.get(1) as String)
-                "listAllBranches" -> listAllBranches((args?.get(0) as File).name)
-                "cancel" -> onCancel()
-                "close" -> Unit
-                else -> when (method.returnType) {
-                    Boolean::class.javaPrimitiveType -> false
-                    Int::class.javaPrimitiveType -> 0
-                    List::class.java -> emptyList<String>()
-                    else -> null
-                }
-            }
-        } as GitOperationSession
+        object : FakeGitOperationSession() {
+            override fun fetch(workDir: File): GitResult = fetchByDir(workDir.name)
+
+            override fun listRemoteHeads(workDir: File, url: String): List<String> = remoteHeadsByUrl(url)
+
+            override fun listAllBranches(workDir: File): List<String> = branchesByDir(workDir.name)
+
+            override fun cancel() = onCancel()
+
+            override fun close() = Unit
+        }
 }

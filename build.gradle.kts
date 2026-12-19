@@ -61,6 +61,8 @@ dependencies {
     testImplementation("com.google.code.gson:gson:2.11.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlin:kotlin-test")
+    // Shared typed Git test doubles from core's test fixtures (test-only; never ships).
+    testImplementation(testFixtures(project(":core")))
     // Architecture dependency-direction rules run on compiled main classes as a test.
     // Test-only: never ships in the plugin artifact.
     testImplementation("com.tngtech.archunit:archunit:1.4.1")

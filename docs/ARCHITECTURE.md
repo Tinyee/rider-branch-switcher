@@ -67,7 +67,7 @@ require a different preset, checkpoint, and recovery model.
 | `service` | Project-scoped state, preset repository, write lease | `BranchSwitcherService.kt`, `PresetRepository.kt` |
 | `workflow` | Reusable use cases and cancellable read coordination independent of IntelliJ APIs | `SwitchRunner.kt`, `RepositoryStateRefreshCoordinator.kt` |
 | `platform` | IntelliJ progress/cancellation/background adapters | `GitBackgroundRunner.kt`, `SwitchAdapters.kt` |
-| `git` | CLI command construction, inspection, and process lifecycle | `GitOps.kt`, `GitCommandClient.kt`, `GitProcessRunner.kt`, `GitOutputDrainer.kt` |
+| `git` | CLI command construction, inspection, and process lifecycle | `GitOps.kt`, `GitCommandClient.kt` (capability facade), `GitCommandExecutor.kt`, `GitProcessRunner.kt`, `GitOutputDrainer.kt` |
 | `ui` | Tool Window, editors, dialogs, notifications, and screen commands | `BranchSwitcherPanel.kt`, `MainRepository.kt`, `PresetEditor.kt`, `SwitchFlowCoordinator.kt` |
 | `action` | IDE actions such as `Ctrl+Alt+B` | `SwitchPresetAction.kt` |
 | `settings` | IntelliJ settings form and service binding | `BranchSwitcherConfigurable.kt` |
@@ -101,7 +101,7 @@ Preset editing:
   PresetListManager -> PresetEditor -> SubmoduleRowManager
 
 Git command:
-  GitOps -> GitCommandClient -> GitProcessRunner -> GitOutputDrainer
+  GitOps -> GitCommandClient (capability groups) -> GitCommandExecutor -> GitProcessRunner -> GitOutputDrainer
 ```
 
 ## Preset Persistence
@@ -226,7 +226,8 @@ registration because rolling the main repository back may legitimately make a
 checkpointed path obsolete.
 
 The index.lock check-then-act window is closed inside the CLI git layer:
-`GitCommandClient.runIndexMutation` rechecks `index.lock` immediately before
+`GitCommandExecutor.runIndexMutation` (called by the command groups behind
+`GitCommandClient`) rechecks `index.lock` immediately before
 every index/worktree mutation (checkout, pull, stash, stash paths, stash apply,
 reset, submodule init) and throws a structured `IndexLockBlockedException` when
 a lock has appeared; reads, fetch, stash drop, branch delete, and submodule sync
@@ -386,7 +387,10 @@ so save failures and screen refresh behavior remain consistent.
 ## Git And Cancellation
 
 `GitOps` implements the aggregate Git interface but delegates commands to
-`GitCommandClient`. Only `GitProcessRunner` starts and waits for operating-system
+`GitCommandClient`. That class is a thin capability facade over one
+`GitCommandExecutor` and package-private command groups (repository inspection,
+switch, stash, submodule registration, and branch commands). Only `GitProcessRunner`
+starts and waits for operating-system
 processes; the sole exception is `GitOps.isGitOnPath()`, which probes
 `git --version` directly — a deliberate allowance enforced by the ArchUnit
 process-ownership rule. It admits at most four active Git processes and assigns their stdout
@@ -460,8 +464,10 @@ Use the narrowest owner for a change:
 - Add a switch stage: create or update a `SwitchStep` in `core/switch`, then add
   focused pure tests.
 - Add a Git command: extend the narrowest capability interface in
-  `core/git`, implement it in `GitCommandClient`, and test command/process
-  behavior.
+  `core/git`, implement it in the matching command group (`GitRepositoryCommands`,
+  `GitSwitchCommands`, `GitStashCommands`, `GitSubmoduleCommands`, or
+  `GitBranchCommands`), delegate it from `GitCommandClient`, and test
+  command/process behavior.
 - Add a reusable use case: place platform-independent orchestration in
   `workflow`; inject operation adapters and keep dialogs and notifications in
   `ui`.

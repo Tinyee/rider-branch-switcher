@@ -1,5 +1,6 @@
 package com.submodule.branchswitcher.ui
 
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.git.SubmoduleRegistration
 import com.submodule.branchswitcher.log.createStringAppender
@@ -9,7 +10,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.lang.reflect.Proxy
 import java.nio.file.Paths
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -145,21 +145,9 @@ class SubmoduleRegistryTest {
         assertTrue("condition not met within ${loadCompletionTimeoutSeconds}s", condition())
     }
 
-    /** Proxy Git session answering only `registeredSubmodules`; other methods return defaults. */
+    /** Typed Git session answering `registeredSubmodules`. */
     private fun session(registered: () -> List<SubmoduleRegistration>): GitOperationSession =
-        Proxy.newProxyInstance(
-            GitOperationSession::class.java.classLoader,
-            arrayOf(GitOperationSession::class.java),
-        ) { _, method, _ ->
-            when (method.name) {
-                "registeredSubmodules" -> registered()
-                "cancel", "close" -> Unit
-                else -> when (method.returnType) {
-                    Boolean::class.javaPrimitiveType -> false
-                    Int::class.javaPrimitiveType -> 0
-                    List::class.java -> emptyList<Any>()
-                    else -> null
-                }
-            }
-        } as GitOperationSession
+        object : FakeGitOperationSession() {
+            override fun registeredSubmodules(gitRoot: java.io.File): List<SubmoduleRegistration> = registered()
+        }
 }

@@ -1,10 +1,10 @@
 package com.submodule.branchswitcher.operation
 
 import com.submodule.branchswitcher.git.GitOperationSession
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.lang.reflect.Proxy
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -74,20 +74,11 @@ class SessionCancelGuardTest {
         assertTrue("current session must be cancelled", secondCancelled.get())
     }
 
-    /** Proxy Git session routing `cancel` to [onCancel]; other methods return defaults. */
+    /** Typed Git session routing `cancel` to [onCancel]. */
     private fun fakeSession(onCancel: AtomicBoolean): GitOperationSession =
-        Proxy.newProxyInstance(
-            GitOperationSession::class.java.classLoader,
-            arrayOf(GitOperationSession::class.java),
-        ) { _, method, _ ->
-            when (method.name) {
-                "cancel" -> onCancel.set(true)
-                "close" -> Unit
-                else -> when (method.returnType) {
-                    Boolean::class.javaPrimitiveType -> false
-                    Int::class.javaPrimitiveType -> 0
-                    else -> null
-                }
+        object : FakeGitOperationSession() {
+            override fun cancel() {
+                onCancel.set(true)
             }
-        } as GitOperationSession
+        }
 }

@@ -1,5 +1,6 @@
 package com.submodule.branchswitcher
 
+import com.tngtech.archunit.base.DescribedPredicate
 import com.tngtech.archunit.core.domain.JavaClass
 import com.tngtech.archunit.core.domain.JavaClass.Predicates.resideInAPackage
 import com.tngtech.archunit.core.domain.JavaClasses
@@ -59,6 +60,43 @@ class ArchitectureRulesTest {
             "javax..sound..",
             "javax..swing..",
         )
+
+        /** Packages that exist only in the plugin module; workflow must not reach them. */
+        private val PLUGIN_ONLY_WORKFLOW_PACKAGE_PREFIXES = setOf(
+            "com.submodule.branchswitcher.action",
+            "com.submodule.branchswitcher.git.impl",
+            "com.submodule.branchswitcher.platform",
+            "com.submodule.branchswitcher.service",
+            "com.submodule.branchswitcher.ui",
+        )
+
+        /**
+         * Packages that may contain both core contracts and plugin implementations (`log`,
+         * `settings`, `git`). In these packages the compiled class name decides ownership:
+         * a class that is absent from [CORE_CLASSES] belongs to the plugin, including
+         * Kotlin file facades such as `BranchSwitcherConfigurableKt`.
+         */
+        private val SHARED_WITH_CORE_PACKAGE_PREFIXES = setOf(
+            "com.submodule.branchswitcher.git",
+            "com.submodule.branchswitcher.log",
+            "com.submodule.branchswitcher.settings",
+        )
+
+        private val CORE_CLASS_NAMES: Set<String> by lazy {
+            CORE_CLASSES.map { it.name }.toSet()
+        }
+
+        private val WORKFLOW_PLUGIN_IMPLEMENTATION = DescribedPredicate.describe<JavaClass>(
+            "are plugin-only classes (outside core or absent from core in a shared package)",
+        ) { clazz ->
+            clazz.packageName == "com.submodule.branchswitcher" ||
+                PLUGIN_ONLY_WORKFLOW_PACKAGE_PREFIXES.any { prefix ->
+                    clazz.packageName == prefix || clazz.packageName.startsWith("$prefix.")
+                } ||
+                SHARED_WITH_CORE_PACKAGE_PREFIXES.any { prefix ->
+                    clazz.packageName == prefix || clazz.packageName.startsWith("$prefix.")
+                } && clazz.name !in CORE_CLASS_NAMES
+        }
     }
 
     private fun check(rule: ArchRule) = rule.check(MAIN_CLASSES)
@@ -96,13 +134,20 @@ class ArchitectureRulesTest {
 
     @Test
     fun `workflow does not depend on plugin implementation classes`() {
+        val pluginOnlySharedClasses = MAIN_CLASSES.asSequence().filter { clazz ->
+            SHARED_WITH_CORE_PACKAGE_PREFIXES.any { prefix ->
+                clazz.packageName == prefix || clazz.packageName.startsWith("$prefix.")
+            } && clazz.name !in CORE_CLASS_NAMES
+        }.toList()
+        assertTrue(
+            "shared packages must contain plugin-only classes, otherwise the class-name " +
+                "fallback would be vacuous",
+            pluginOnlySharedClasses.isNotEmpty(),
+        )
         check(
             noClasses()
                 .that().resideInAPackage("..workflow..")
-                .should().dependOnClassesThat().resideInAnyPackage(
-                    "com.submodule.branchswitcher.git.impl..",
-                    "com.submodule.branchswitcher",
-                )
+                .should().dependOnClassesThat(WORKFLOW_PLUGIN_IMPLEMENTATION)
         )
     }
 
@@ -194,6 +239,7 @@ class ArchitectureRulesTest {
         assertPackagePresent("..workflow..")
         assertPackagePresent("..platform..")
         assertPackagePresent("..service..")
+        assertPackagePresent("..action..")
         assertPackagePresent("..switch..")
         assertPackagePresent("..git..")
     }

@@ -10,8 +10,9 @@ import com.submodule.branchswitcher.log.withContext
 import com.submodule.branchswitcher.model.PreflightRow
 import com.submodule.branchswitcher.model.Preset
 import com.submodule.branchswitcher.model.ResolvedSwitchRequest
-import com.submodule.branchswitcher.service.BranchSwitcherService
+import com.submodule.branchswitcher.operation.GitOperationRunner
 import com.submodule.branchswitcher.platform.GitBackgroundRunner
+import com.submodule.branchswitcher.service.BranchSwitcherService
 import com.submodule.branchswitcher.platform.refreshVcsTail
 import com.submodule.branchswitcher.operation.GitOperationResult
 import com.submodule.branchswitcher.switch.OperationCancelledException
@@ -64,7 +65,7 @@ internal class SwitchUiCompletion(
  * Both entries confirm through the same [SwitchPreviewDialog]; preflight logic,
  * submodule-init confirmation, and post-execution tail are shared here.
  */
-class SwitchFlowCoordinator(
+internal class SwitchFlowCoordinator(
     private val project: Project,
     private val service: BranchSwitcherService,
     /** Shared write-lease launcher, owned by the caller so every entry point reuses one instance. */
@@ -74,20 +75,32 @@ class SwitchFlowCoordinator(
      * so the Tool Window can show the same in-progress state as a forward switch.
      */
     private val onRollbackInProgress: ((Boolean) -> Unit)? = null,
+    /** Narrow seams below have real defaults; tests inject deterministic doubles. */
+    private val resultPresenter: SwitchResultPresenter = SwitchResultPresenter(project, service),
+    private val probe: suspend (Path, Preset, AppLogger, OperationContext) -> List<PreflightRow> =
+        { root, preset, log, operationContext ->
+            SwitchPreflightUi(project, service).probe(root, preset, log, operationContext)
+        },
+    private val choosePreview: (ResolvedSwitchRequest, List<PreflightRow>) -> ConfirmedSwitchPreview? =
+        { request, rows -> SwitchPreviewDialog(project, request, rows).showSelection() },
+    private val operationRunnerFactory: () -> GitOperationRunner =
+        { GitBackgroundRunner(project, service.gitClient) },
+    private val scheduleUi: (() -> Unit) -> Unit = { project.invokeLaterIfAlive(it) },
+    private val refreshVcs: (root: Path, paths: Set<String>, log: AppLogger, onUi: () -> Unit) -> Unit =
+        { root, paths, log, onUi ->
+            refreshVcsTail(project, root, paths, log, { scheduleUi(it) }, onUi)
+        },
 ) {
     private val preflightUi = SwitchPreflightUi(project, service)
-    private val resultPresenter = SwitchResultPresenter(project, service)
 
-    private fun uiLater(block: () -> Unit) {
-        project.invokeLaterIfAlive(block)
-    }
+    private fun uiLater(block: () -> Unit) = scheduleUi(block)
 
     private suspend fun preflight(
         root: Path,
         preset: Preset,
         log: AppLogger,
         operationContext: OperationContext,
-    ): List<PreflightRow> = preflightUi.probe(root, preset, log, operationContext)
+    ): List<PreflightRow> = probe(root, preset, log, operationContext)
 
     /**
      * Resolves which missing submodule directories the user has approved for
@@ -157,8 +170,7 @@ class SwitchFlowCoordinator(
             }
             uiLater {
                 val request = service.resolveSwitchRequest(preset)
-                val preview = SwitchPreviewDialog(project, request, probeResult)
-                val selection = preview.showSelection()
+                val selection = choosePreview(request, probeResult)
                     ?: run {
                         log.withContext(operationContext).info("switch declined by user: preview cancelled")
                         onDecline("switch cancelled by user - preview declined")
@@ -226,7 +238,7 @@ class SwitchFlowCoordinator(
             },
             afterRelease = { runResult ->
                 val operationLog = log.withContext(operationContext.inPhase("refresh"))
-                refreshVcsTail(project, root, preset.submodules.keys, operationLog, ::uiLater) {
+                refreshVcs(root, preset.submodules.keys, operationLog) {
                     completion.completeAfter {
                         resultPresenter.presentSwitchResult(
                             preset = preset,
@@ -241,7 +253,7 @@ class SwitchFlowCoordinator(
         ) {
             SwitchRunner(
                 projectRoot = root,
-                operations = GitBackgroundRunner(project, service.gitClient),
+                operations = operationRunnerFactory(),
                 preApprovedSubmoduleInit = preApprovedSubmoduleInit,
                 collisionDiscards = collisionDiscards,
             ).execute(
@@ -279,7 +291,7 @@ class SwitchFlowCoordinator(
             afterRelease = { recoveryOutcome ->
                 val checkpointPaths = execution.checkpoint.orEmpty().keys.filterTo(mutableSetOf()) { it != "." }
                 val refreshLog = log.withContext(operationContext.inPhase("recovery-refresh"))
-                refreshVcsTail(project, root, checkpointPaths, refreshLog, ::uiLater) {
+                refreshVcs(root, checkpointPaths, refreshLog) {
                     val recoveredExecution = recoveryOutcome?.let {
                         execution.copy(state = it.stashRestore.state)
                     } ?: execution
@@ -292,7 +304,7 @@ class SwitchFlowCoordinator(
                 }
             },
         ) {
-            val rollbackBackgroundResult = GitBackgroundRunner(project, service.gitClient).run(
+            val rollbackBackgroundResult = operationRunnerFactory().run(
                 Bundle.msg("progress.rollback"),
             ) { indicator, operation ->
                 indicator.isIndeterminate = true

@@ -1,5 +1,6 @@
 package com.submodule.branchswitcher.ui
 
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.log.createStringAppender
 import kotlinx.coroutines.CancellationException
@@ -9,7 +10,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -168,21 +168,15 @@ class ComboBranchSelectionTest {
 
     private fun branchOperation(load: () -> List<String>): GitOperationSession {
         val cancelled = AtomicBoolean(false)
-        return Proxy.newProxyInstance(
-            GitOperationSession::class.java.classLoader,
-            arrayOf(GitOperationSession::class.java),
-        ) { _, method, _ ->
-            when (method.name) {
-                "listAllBranches" -> if (cancelled.get()) throw CancellationException("cancelled") else load()
-                "cancel" -> cancelled.set(true)
-                "close" -> Unit
-                else -> when (method.returnType) {
-                    Boolean::class.javaPrimitiveType -> false
-                    Int::class.javaPrimitiveType -> 0
-                    List::class.java -> emptyList<String>()
-                    else -> null
-                }
+        return object : FakeGitOperationSession() {
+            override fun listAllBranches(workDir: java.io.File): List<String> =
+                if (cancelled.get()) throw CancellationException("cancelled") else load()
+
+            override fun cancel() {
+                cancelled.set(true)
             }
-        } as GitOperationSession
+
+            override fun close() = Unit
+        }
     }
 }

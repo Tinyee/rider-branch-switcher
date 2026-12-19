@@ -1,5 +1,6 @@
 plugins {
     id("org.jetbrains.kotlin.jvm") version "2.3.0"
+    id("java-test-fixtures")
     id("io.gitlab.arturbosch.detekt") version "1.23.7"
     id("info.solidsoft.pitest") version "1.19.0"
     id("jacoco")
@@ -28,6 +29,8 @@ dependencies {
     testImplementation("org.jetbrains.kotlin:kotlin-stdlib")
     testImplementation("org.jetbrains.kotlin:kotlin-test")
     testRuntimeOnly("org.junit.vintage:junit-vintage-engine:5.10.2")
+    // The shared Git test fixtures are Kotlin source compiled in their own source set.
+    testFixturesImplementation("org.jetbrains.kotlin:kotlin-stdlib")
 }
 
 kotlin {

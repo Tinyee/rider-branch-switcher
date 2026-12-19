@@ -1,5 +1,6 @@
 package com.submodule.branchswitcher.workflow
 
+import com.submodule.branchswitcher.git.FakeGitOperationSession
 import com.submodule.branchswitcher.git.GitOperationSession
 import com.submodule.branchswitcher.git.GitRepositoryInspection
 import com.submodule.branchswitcher.git.impl.GIT_PROCESS_BACKGROUND_BUDGET
@@ -14,7 +15,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
-import java.lang.reflect.Proxy
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -182,31 +182,22 @@ class RepositoryStateRefreshCoordinatorTest {
     private fun stateOperation(
         branch: () -> String,
         onCancel: () -> Unit = {},
-    ): GitOperationSession = Proxy.newProxyInstance(
-        GitOperationSession::class.java.classLoader,
-        arrayOf(GitOperationSession::class.java),
-    ) { _, method, _ ->
-        when (method.name) {
-            "currentBranch" -> branch()
-            // The single-invocation inspection folds branch + dirty into one read, matching
-            // the optimized production client (a Proxy cannot inherit the interface default).
-            "inspectRepositoryState" -> GitRepositoryInspection(
+    ): GitOperationSession =
+        object : FakeGitOperationSession() {
+            override fun currentBranch(workDir: File): String = branch()
+
+            override fun inspectRepositoryState(workDir: File): GitRepositoryInspection =
+                GitRepositoryInspection(
                 isGitRepository = true,
                 currentBranch = branch(),
                 head = null,
                 dirtyFileCount = 0,
             )
-            "isDirty" -> false
-            "isGitRepo" -> true
-            "cancel" -> onCancel()
-            "close" -> Unit
-            "registeredSubmodules", "listAllBranches", "listSubmodulePaths" -> emptyList<Any>()
-            else -> when (method.returnType) {
-                Boolean::class.javaPrimitiveType -> false
-                Int::class.javaPrimitiveType -> 0
-                Long::class.javaPrimitiveType -> 0L
-                else -> null
-            }
+
+            override fun isDirty(workDir: File): Boolean = false
+
+            override fun cancel() = onCancel()
+
+            override fun close() = Unit
         }
-    } as GitOperationSession
 }

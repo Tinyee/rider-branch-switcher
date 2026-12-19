@@ -81,7 +81,7 @@ Preset 编辑：
   PresetListManager -> PresetEditor -> SubmoduleRowManager
 
 Git 命令：
-  GitOps -> GitCommandClient -> GitProcessRunner -> GitOutputDrainer
+  GitOps -> GitCommandClient（能力分组） -> GitCommandExecutor -> GitProcessRunner -> GitOutputDrainer
 ```
 
 ## 完整切换流程
@@ -109,7 +109,7 @@ Recovery 不使用当前注册状态，因为主仓回滚后某个 checkpoint �
 它通过独立的 checkpoint 安全规则恢复。
 
 index.lock 的 check-then-act 竞态窗口在 CLI Git 层内部关闭：
-`GitCommandClient.runIndexMutation` 在每次索引/工作区写操作（checkout、pull、stash、
+`GitCommandExecutor.runIndexMutation`（由 `GitCommandClient` 背后的命令分组调用）在每次索引/工作区写操作（checkout、pull、stash、
 stash paths、stash apply、reset、submodule init）启动前立即重查 `index.lock`，一旦发现
 新锁就抛出结构化的 `IndexLockBlockedException`；读命令、fetch、stash drop、删除分支和
 submodule sync 不受此闸门约束。`IndexLockBlock` 和 `LockBlockedPresentation` 把被阻塞
@@ -338,7 +338,8 @@ stdout 超过 8 MiB 会明确失败，stderr 只保留最后 128 KiB 诊断内�
 
 - 修改切换规则：`core/switch`
 - 修改后台操作契约：`core/operation`
-- 修改 Git 命令：`core/git` 接口和插件层 `git`
+- 修改 Git 命令：`core/git` 接口和插件层 `git` 中对应的命令分组
+  （Repository / Switch / Stash / Submodule / Branch），再从 `GitCommandClient` 委托
 - 修改 preset JSON：core 的 model、validation 和 `PresetLoader`
 - 修改可复用业务流程：`workflow`，不得直接引用 IntelliJ 或 `platform`
 - 修改后台任务或取消：`platform`
