@@ -121,14 +121,12 @@ internal val LOADING_BRANCH: String = Bundle.msg("status.loading")
 /**
  * Whether a submodule directory holds an initialized repository.
  *
- * A worktree's `.git` is a FILE pointing at the real git directory; a normal
- * checkout's is a DIRECTORY. Either counts as initialized, so the check is
- * "`.git` exists as a directory OR as a file" — a plain `exists()` is true for
- * both, which is why the distinction is worth stating once here.
+ * A worktree's `.git` is a file pointing at the real git directory; a normal
+ * checkout's is a directory. `exists()` covers both, and a missing directory
+ * cannot contain `.git`.
  */
 internal fun isInitializedSubmodule(repositoryDirectory: File): Boolean =
-    repositoryDirectory.exists() &&
-        (repositoryDirectory.resolve(".git").exists() || File(repositoryDirectory, ".git").isFile)
+    repositoryDirectory.resolve(".git").exists()
 
 /**
  * Normalizes the branch choices for one combo: deduplicates and drops blank or

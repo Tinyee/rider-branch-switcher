@@ -180,25 +180,26 @@ class SwitchExecutor @JvmOverloads constructor(
                 checkpointFailure(switchState, OperationIssueCode.CHECKPOINT_UNAVAILABLE, null),
             )
         }
-    } catch (error: GitQueryException) {
-        // A cancelled/interrupted Git query surfaces as OperationCancelledException from the
-        // git read boundary, so this catch is only reached by real query failures.
-        log.error("[checkpoint] switch aborted: git query failed: ${error.result.diagnostic()}")
-        Checkpoint.Failed(
-            checkpointFailure(switchState, OperationIssueCode.GIT_QUERY_FAILED, error.result.diagnostic()),
-        )
     } catch (error: OperationCancelledException) {
         // A cancelled checkpoint read is a user cancel, never a checkpoint failure.
         throw error
     } catch (error: RuntimeException) {
+        Checkpoint.Failed(checkpointFailureFor(switchState, error))
+    }
+
+    private fun checkpointFailureFor(
+        switchState: SwitchState,
+        error: RuntimeException,
+    ): SwitchExecutionResult {
+        val diagnostic = probeFailureDiagnostic(error)
+        // Cancelled/interrupted Git queries surface as OperationCancelledException from
+        // the read boundary, so a query failure here is a real failure.
+        if (error is GitQueryException) {
+            log.error("[checkpoint] switch aborted: git query failed: $diagnostic")
+            return checkpointFailure(switchState, OperationIssueCode.GIT_QUERY_FAILED, diagnostic)
+        }
         log.logFailure("[checkpoint] switch aborted: unable to record every existing repository", error)
-        Checkpoint.Failed(
-            checkpointFailure(
-                switchState,
-                OperationIssueCode.CHECKPOINT_UNAVAILABLE,
-                "${error.javaClass.simpleName}: ${error.message}",
-            ),
-        )
+        return checkpointFailure(switchState, OperationIssueCode.CHECKPOINT_UNAVAILABLE, diagnostic)
     }
 
     /** Executes the pipeline steps and folds their outcomes into one structured result. */
@@ -332,29 +333,18 @@ class SwitchExecutor @JvmOverloads constructor(
             control = context.operationControl,
             discardApprovedFor = { path -> state.checkoutSucceeded(path) },
         )
-    } catch (error: SwitchStepException) {
-        log.logFailure("[stash restore] exception", error.cause)
-        StashRestoreResult(
-            error.latestState,
-            listOf(
-                OperationIssue(
-                    stage = OperationStage.STASH_RESTORE,
-                    code = OperationIssueCode.STASH_RESTORE_FAILED,
-                    severity = OperationIssueSeverity.ERROR,
-                    diagnostic = "${error.cause.javaClass.simpleName}: ${error.cause.message}",
-                ),
-            ),
-        )
     } catch (error: RuntimeException) {
-        log.logFailure("[stash restore] exception", error)
+        val stepError = error as? SwitchStepException
+        val cause = stepError?.cause ?: error
+        log.logFailure("[stash restore] exception", cause)
         StashRestoreResult(
-            state,
+            stepError?.latestState ?: state,
             listOf(
                 OperationIssue(
                     stage = OperationStage.STASH_RESTORE,
                     code = OperationIssueCode.STASH_RESTORE_FAILED,
                     severity = OperationIssueSeverity.ERROR,
-                    diagnostic = "${error.javaClass.simpleName}: ${error.message}",
+                    diagnostic = "${cause.javaClass.simpleName}: ${cause.message}",
                 ),
             ),
         )
@@ -472,21 +462,17 @@ class SwitchExecutor @JvmOverloads constructor(
     private fun safeBlockingLockIssues(context: SwitchContext, preset: Preset): List<OperationIssue>? =
         try {
             blockingLockIssues(context, preset)
-        } catch (e: GitQueryException) {
-            // A cancelled/interrupted lock probe surfaces as OperationCancelledException from
-            // the git read boundary, so this catch is only reached by real query failures.
-            preMutationLockProbeFailure(e.result.diagnostic())
         } catch (e: OperationCancelledException) {
             // A cancelled lock probe is a user cancel and must propagate, not degrade to
             // a structured pre-mutation failure.
             throw e
         } catch (e: RuntimeException) {
-            // Mirrors recordCheckpoint's broader catch: a lock probe that fails for a
-            // non-query reason (a path that cannot be resolved) must still surface as a
-            // structured pre-mutation result instead of escaping execute() and collapsing
-            // the whole switch into a generic failure without recovery.
-            preMutationLockProbeFailure("${e.javaClass.simpleName}: ${e.message}")
+            preMutationLockProbeFailure(probeFailureDiagnostic(e))
         }
+
+    private fun probeFailureDiagnostic(error: RuntimeException): String =
+        (error as? GitQueryException)?.result?.diagnostic()
+            ?: "${error.javaClass.simpleName}: ${error.message}"
 
     private fun preMutationLockProbeFailure(diagnostic: String): List<OperationIssue> {
         val issue = OperationIssue(

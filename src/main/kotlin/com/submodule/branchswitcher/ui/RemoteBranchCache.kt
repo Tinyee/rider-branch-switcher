@@ -8,23 +8,22 @@ internal class RemoteBranchCache(
 
     private val entries = java.util.concurrent.ConcurrentHashMap<String, Entry>()
 
-    @Synchronized
     fun get(url: String): List<String>? {
         val entry = entries[url] ?: return null
         val age = System.currentTimeMillis() - entry.storedAt
         if (age >= ttlMillis) {
-            entries.remove(url)
+            // Remove only the entry we judged stale: a concurrent put may already have
+            // replaced it with a fresh value that must survive this read.
+            entries.remove(url, entry)
             return null
         }
         return entry.names
     }
 
-    @Synchronized
     fun put(url: String, names: List<String>) {
         entries[url] = Entry(names, System.currentTimeMillis())
     }
 
-    @Synchronized
     fun invalidate(url: String) {
         entries.remove(url)
     }

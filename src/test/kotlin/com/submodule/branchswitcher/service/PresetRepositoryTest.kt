@@ -18,13 +18,24 @@ import java.nio.file.Path
 
 class PresetRepositoryTest {
 
+    /** Baselines threaded explicitly by the production callers, tracked per test repository. */
+    private val testBaselines = java.util.WeakHashMap<PresetRepository, ByteArray?>()
+
+    private suspend fun PresetRepository.testLoad(): PresetLoadOutcome {
+        val outcome = load().getOrThrow()
+        testBaselines[this] = outcome.digest
+        return outcome
+    }
+
     /**
-     * Test-only equivalent of the removed `save()`: persists against the repository's
-     * last-recorded digest. Lets existing scenarios exercise [saveWithBaseline] without
-     * each having to thread the baseline through.
+     * Test convenience matching the tool window's flow: each save adopts the digest it
+     * returns as the next baseline, without keeping that state inside the production class.
      */
-    private suspend fun PresetRepository.save(newPresets: List<Preset>): ByteArray? =
-        saveWithBaseline(newPresets, recordedDigestForTest)
+    private suspend fun PresetRepository.save(newPresets: List<Preset>): ByteArray? {
+        val written = saveWithBaseline(newPresets, testBaselines[this])
+        testBaselines[this] = written
+        return written
+    }
 
     @Test
     fun `failed save keeps the last persisted snapshot in memory`() = runBlocking {
@@ -37,7 +48,7 @@ class PresetRepositoryTest {
             loader = { Result.success(PresetLoadResult(file, PresetFile(listOf(original)), null)) },
             saver = { _, _ -> if (failSave) throw IOException("read only") else byteArrayOf() },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         val failedSave = runCatching { repository.save(listOf(Preset("dev", "dev"))) }
         assertTrue(failedSave.exceptionOrNull() is IOException)
@@ -90,7 +101,7 @@ class PresetRepositoryTest {
             },
             saver = { _, _ -> saveAttempts++; byteArrayOf() },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
         loadSucceeds = false
 
         repository.load()
@@ -124,7 +135,7 @@ class PresetRepositoryTest {
                 byteArrayOf()
             },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         val save = async { repository.save(listOf(Preset("dev", "dev"))) }
         saveStarted.await()
@@ -144,7 +155,7 @@ class PresetRepositoryTest {
     fun `save refuses to overwrite when the file changed on disk since load`() = runBlocking {
         val original = Preset("main", "main")
         val harness = digestHarness(tempFile, listOf(original))
-        harness.repository.load().getOrThrow()
+        harness.repository.testLoad()
 
         harness.digest = byteArrayOf(2) // external edit after load
         val exception = runCatching { harness.repository.save(listOf(Preset("dev", "dev"))) }.exceptionOrNull()
@@ -156,7 +167,7 @@ class PresetRepositoryTest {
     @Test
     fun `save proceeds when the on-disk digest is unchanged`() = runBlocking {
         val harness = digestHarness(tempFile, listOf(Preset("main", "main")))
-        harness.repository.load().getOrThrow()
+        harness.repository.testLoad()
 
         val updated = Preset("dev", "dev")
         harness.repository.save(listOf(updated))
@@ -167,7 +178,7 @@ class PresetRepositoryTest {
     @Test
     fun `save detects a file created after load`() = runBlocking {
         val harness = digestHarness(tempFile, listOf(Preset("main", "main")), initialDigest = null)
-        harness.repository.load().getOrThrow() // recordedDigest is null; file did not exist
+        harness.repository.testLoad() // baseline is null; file did not exist
 
         harness.digest = byteArrayOf(1) // file created externally after load
         val exception = runCatching { harness.repository.save(listOf(Preset("dev", "dev"))) }.exceptionOrNull()
@@ -176,13 +187,13 @@ class PresetRepositoryTest {
     }
 
     @Test
-    fun `recorded digest refreshes after a successful save`() = runBlocking {
+    fun `successful save returns the digest to use as the next baseline`() = runBlocking {
         val harness = digestHarness(tempFile, listOf(Preset("main", "main")))
         harness.writtenDigest = byteArrayOf(99) // the saver reports the bytes it wrote
-        harness.repository.load().getOrThrow()
+        harness.repository.testLoad()
 
         val updated = Preset("dev", "dev")
-        harness.repository.save(listOf(updated)) // current [1] == recorded [1]; recorded refreshes to [99]
+        harness.repository.save(listOf(updated)) // current [1] == baseline [1]; next baseline becomes [99]
         assertEquals(listOf(updated), harness.repository.presets)
 
         harness.digest = byteArrayOf(100) // external edit after our save
@@ -191,11 +202,11 @@ class PresetRepositoryTest {
     }
 
     @Test
-    fun `load records the digest of the bytes the loader parsed, not a separate re-read`() = runBlocking {
+    fun `load returns the digest of the bytes the loader parsed, not a separate re-read`() = runBlocking {
         val root = Files.createTempDirectory("preset-repository")
         val file = root.resolve(".idea/branch-presets.json")
         // The loader parses bytes with digest [1]; a separate re-read of the file would
-        // report [2]. Load must record the loader's digest, so a save after the file
+        // report [2]. Load must return the loader's digest, so a save after the file
         // changed is detected as a conflict.
         val loaderDigest = byteArrayOf(1)
         val onDiskDigest = byteArrayOf(2)
@@ -206,7 +217,7 @@ class PresetRepositoryTest {
             saver = { _, _ -> saveAttempts++; byteArrayOf() },
             digester = { onDiskDigest },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         val exception = runCatching { repository.save(listOf(Preset("dev", "dev"))) }.exceptionOrNull()
         assertTrue(exception is PresetFileChangedException)
@@ -232,7 +243,7 @@ class PresetRepositoryTest {
             saver = { _, _ -> byteArrayOf() },
         )
 
-        val outcome = repository.load().getOrThrow()
+        val outcome = repository.testLoad()
 
         assertEquals(listOf("bad A", "bad B"), outcome.droppedNames)
         assertEquals(file, outcome.file)
@@ -266,7 +277,7 @@ class PresetRepositoryTest {
             },
             digester = { path -> if (Files.exists(path)) sha256(Files.readAllBytes(path)) else null },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
         val backup = file.resolveSibling("branch-presets.json.bak")
         assertFalse(Files.exists(backup))
 
@@ -309,7 +320,7 @@ class PresetRepositoryTest {
             },
             digester = { path -> if (Files.exists(path)) sha256(Files.readAllBytes(path)) else null },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         val exception = checkNotNull(
             runCatching { repository.save(listOf(Preset("dev", "dev"))) }.exceptionOrNull(),
@@ -346,7 +357,7 @@ class PresetRepositoryTest {
             saver = { _, _ -> byteArrayOf() },
             digester = { diskDigest },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         repository.save(listOf(Preset("dev", "dev")))
 
@@ -369,7 +380,7 @@ class PresetRepositoryTest {
             saver = { _, _ -> byteArrayOf() },
             digester = { byteArrayOf(2) },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         val exception = runCatching { repository.save(listOf(Preset("dev", "dev"))) }.exceptionOrNull()
 
@@ -400,12 +411,12 @@ class PresetRepositoryTest {
             digester = { onDisk },
         )
         // The window loaded when the disk was D1...
-        repository.load().getOrThrow()
+        repository.testLoad()
         val windowBaseline = d1
         // ...then an external edit (or the shortcut reload) moved the disk to D2 and the
         // shared repository recorded D2.
         onDisk = d2
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         // The window saves its stale D1-based list: must be refused, not silently written.
         val exception = runCatching {
@@ -428,7 +439,7 @@ class PresetRepositoryTest {
             saver = { _, _ -> saveAttempts++; byteArrayOf() },
             digester = { d1 },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         repository.saveWithBaseline(listOf(Preset("dev", "dev")), d1)
 
@@ -454,7 +465,7 @@ class PresetRepositoryTest {
             saver = { _, _ -> d2.also { onDisk = it } },
             digester = { onDisk },
         )
-        repository.load().getOrThrow()
+        repository.testLoad()
 
         val written = repository.saveWithBaseline(listOf(Preset("a", "a")), d1)
         // The second save must use the digest this window's own write produced.
@@ -480,8 +491,8 @@ class PresetRepositoryTest {
         )
         val windowA = repository()
         val windowB = repository()
-        windowA.load().getOrThrow() // window A builds its list while the file is absent
-        windowB.load().getOrThrow()
+        windowA.testLoad() // window A builds its list while the file is absent
+        windowB.testLoad()
 
         // Window B saves first, creating the file and advancing the on-disk digest.
         windowB.saveWithBaseline(listOf(Preset("b", "b")), null)

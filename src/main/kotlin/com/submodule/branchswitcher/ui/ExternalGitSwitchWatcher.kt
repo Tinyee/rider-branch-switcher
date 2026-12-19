@@ -1,6 +1,7 @@
 package com.submodule.branchswitcher.ui
 
 import com.intellij.util.Alarm
+import com.submodule.branchswitcher.git.resolveGitDirectory
 import com.submodule.branchswitcher.log.AppLogger
 import java.io.File
 import java.nio.file.Path
@@ -108,19 +109,7 @@ internal class ExternalGitSwitchWatcher(
  * any other layout returns null so the caller re-queues instead of stopping.
  */
 internal fun mainReflogPath(root: Path): File? {
-    val git = root.resolve(".git").toFile()
-    val gitDir = if (git.isDirectory) {
-        git
-    } else if (git.isFile) {
-        // A worktree's `.git` is a single `gitdir: <path>` line; anything else is not
-        // resolvable, so fall through to null instead of treating the line as a path.
-        val gitDirLine = runCatching { git.readLines().firstOrNull() }.getOrNull()
-        gitDirLine?.takeIf { it.startsWith("gitdir: ") }?.removePrefix("gitdir: ")?.trim()
-            ?.takeIf(String::isNotEmpty)
-            ?.let { root.resolve(it).toFile() }
-    } else {
-        null
-    } ?: return null
+    val gitDir = resolveGitDirectory(root.toFile()) ?: return null
     return File(gitDir, "logs/HEAD")
 }
 

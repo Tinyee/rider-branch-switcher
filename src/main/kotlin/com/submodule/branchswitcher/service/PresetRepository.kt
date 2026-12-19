@@ -40,32 +40,20 @@ class PresetRepository internal constructor(
     private var presetFile: PresetFile = PresetFile()
     private var savedFilePath: Path? = null
     private var synchronizedWithDisk = false
-    @Volatile
-    private var recordedDigest: ByteArray? = null
 
     /** Load saw invalid entries that were dropped; the next save must back up the original first. */
     private var dropBackupPending = false
 
     val presets: List<Preset> get() = presetFile.presets
 
-    /**
-     * The digest recorded at the last load or successful save. Exposed for tests that drive
-     * [saveWithBaseline] directly; production callers use the digest returned by each save.
-     */
-    internal val recordedDigestForTest: ByteArray? get() = recordedDigest
-
     suspend fun load(): Result<PresetLoadOutcome> = access.withLock {
         synchronizedWithDisk = false
-        recordedDigest = null
         dropBackupPending = false
         val base = basePath()
             ?: return@withLock Result.failure(IllegalStateException("project base path is null"))
         withContext(Dispatchers.IO) { loader(base) }.onSuccess { loaded ->
             savedFilePath = loaded.file
             presetFile = loaded.presetFile
-            // The loader derives the digest from the same bytes it parsed, so the
-            // recorded digest can never describe different content than presetFile.
-            recordedDigest = loaded.digest
             dropBackupPending = loaded.droppedNames.isNotEmpty()
             if (loaded.droppedNames.isNotEmpty()) {
                 LOG.warn(
@@ -86,8 +74,7 @@ class PresetRepository internal constructor(
      * whenever the file has moved off that baseline since the list was built — even
      * if the shared repository has since loaded a newer digest (e.g. the preset
      * shortcut called [load] without the window reloading). Without this, the window
-     * could silently overwrite external edits with its stale list. [recordedDigest]
-     * is still advanced so the in-memory cache matches the bytes this write produces.
+     * could silently overwrite external edits with its stale list.
      *
      * The returned digest is what a follow-up save must use as its new baseline: the
      * window's list now reflects these exact bytes, so validating against the old
@@ -106,9 +93,9 @@ class PresetRepository internal constructor(
     }
 
     /**
-     * Shared write tail: verifies the load dropped nothing (backing up the original if it did),
-     * writes [newPresets], and advances [recordedDigest] to the digest of the exact bytes written.
-     * Must be called with the access lock held and the conflict check already done.
+     * Shared write tail: backs up the original when the load dropped invalid entries,
+     * writes [newPresets], and returns the digest of the exact bytes written. Must be
+     * called with the access lock held and the conflict check already done.
      * Returns the digest of the written bytes so callers can adopt it as their new baseline.
      */
     private suspend fun saveLocked(newPresets: List<Preset>, file: Path): ByteArray? {
@@ -128,7 +115,6 @@ class PresetRepository internal constructor(
         val writtenDigest = withContext(Dispatchers.IO) { saver(file, updated) }
         savedFilePath = file
         presetFile = updated
-        recordedDigest = writtenDigest
         return writtenDigest
     }
 
@@ -139,19 +125,17 @@ class PresetRepository internal constructor(
 
     /**
      * Copies the pre-filtered file so entries dropped as invalid at load are recoverable
-     * after the next save rewrites the file without them. Returns the written backup path,
-     * or null when there is no file to preserve. Throws [PresetBackupFailedException]
+     * after the next save rewrites the file without them. Throws [PresetBackupFailedException]
      * (source, backup, cause) when the copy fails; the caller must then refuse the
      * destructive overwrite, because the backup is the only durable copy of the dropped
      * entries.
      */
     @Suppress("TooGenericExceptionCaught") // backup failure is a refusal reason; any IO failure is caught here
-    private fun backupOriginal(file: Path): Path? {
-        if (!Files.exists(file)) return null
+    private fun backupOriginal(file: Path) {
+        if (!Files.exists(file)) return
         val backup = file.resolveSibling(file.fileName.toString() + ".bak")
-        return try {
+        try {
             Files.copy(file, backup, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-            backup
         } catch (e: Exception) {
             LOG.warn("preset backup to $backup failed: ${e.message}", e)
             throw PresetBackupFailedException(file, backup, e)

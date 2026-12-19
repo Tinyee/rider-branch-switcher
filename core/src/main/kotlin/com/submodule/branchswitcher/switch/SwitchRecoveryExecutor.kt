@@ -216,11 +216,9 @@ class SwitchRecoveryExecutor(
             return RepositoryRecoveryOutcome(action, RecoveryActionStatus.ALREADY_RESTORED)
         }
 
-        // Recovery writes (checkout / reset) fail on a stale index.lock, so block
-        // with an actionable message instead of a checkout/reset "File exists" mystery.
-        blockingLock(action, directory)?.let { return it }
-
         if (action.targetBranch == null) {
+            // checkoutRevision re-validates the repository and checks for a stale index.lock
+            // immediately before the write; nothing has been written on this path yet.
             return checkoutRevision(action, directory, action.targetSha, "checkpoint SHA")
         }
 

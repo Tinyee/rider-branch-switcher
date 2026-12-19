@@ -131,6 +131,19 @@ class AppLoggerTest {
     }
 
     @Test
+    fun `logFailure terminates on a cyclic cause chain`() {
+        val messages = mutableListOf<String>()
+        val log = createStringAppender(messages::add)
+        val first = IllegalStateException("first")
+        val second = IllegalStateException("second", first)
+        first.initCause(second)
+
+        log.logFailure("cyclic defect", first)
+
+        assertTrue(messages.any { it.startsWith("[error]") && it.contains("cyclic defect") })
+    }
+
+    @Test
     fun `context logger prefixes messages and preserves throwable logging`() {
         val calls = mutableListOf<String>()
         val logger = object : AppLogger {

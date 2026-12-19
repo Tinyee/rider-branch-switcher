@@ -4,6 +4,7 @@ import com.submodule.branchswitcher.git.GitFailureKind
 import com.submodule.branchswitcher.git.GitQueryException
 import com.submodule.branchswitcher.git.GitResult
 import com.submodule.branchswitcher.git.IndexLockBlockedException
+import com.submodule.branchswitcher.git.resolveGitDirectory
 import com.submodule.branchswitcher.switch.OperationCancelledException
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -100,7 +101,7 @@ internal class GitCommandExecutor(
     }
 
     fun indexLockFile(workDir: File): String? {
-        directGitDirectory(workDir)?.let { gitDirectory ->
+        resolveGitDirectory(workDir)?.let { gitDirectory ->
             val lock = File(gitDirectory, "index.lock")
             return runCatching { lock.canonicalPath }.getOrElse { lock.path }
                 .takeIf { lock.exists() }
@@ -124,23 +125,4 @@ internal class GitCommandExecutor(
      */
     fun isNotGitRepoResult(workDir: File, result: GitResult): Boolean =
         result.failureKind == GitFailureKind.GIT_FAILED && !File(workDir, ".git").exists()
-
-    private fun directGitDirectory(workDir: File): File? {
-        val dotGit = File(workDir, ".git")
-        if (dotGit.isDirectory) return dotGit
-        if (!dotGit.isFile) return null
-        // A worktree's `.git` is a single `gitdir: <path>` line; anything else is not
-        // resolvable, so fall through to null instead of treating the line as a path.
-        val rawPath = runCatching {
-            dotGit.useLines { lines ->
-                lines.firstOrNull()?.trim()
-                    ?.takeIf { it.startsWith("gitdir: ") }
-                    ?.removePrefix("gitdir: ")?.trim()
-            }
-        }.getOrNull()?.takeIf { it.isNotEmpty() } ?: return null
-        return runCatching {
-            val path = File(rawPath)
-            (if (path.isAbsolute) path else File(workDir, rawPath)).canonicalFile
-        }.getOrNull()
-    }
 }

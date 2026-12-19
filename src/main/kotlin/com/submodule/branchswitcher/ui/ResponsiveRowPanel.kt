@@ -129,20 +129,14 @@ internal class ResponsiveRowPanel(
                 contentLeft() + ((availableWidth - packedWidth) / 2).coerceAtLeast(0)
             ResponsiveRowArrangement.PACKED_END ->
                 contentLeft() + (availableWidth - packedWidth).coerceAtLeast(0)
-            ResponsiveRowArrangement.PACKED,
-            ResponsiveRowArrangement.SPACE_BETWEEN,
-            ResponsiveRowArrangement.FILL_TRAILING,
-            -> contentLeft()
+            else -> contentLeft()
         }
-        val trailingX = when (arrangement) {
-            ResponsiveRowArrangement.SPACE_BETWEEN,
-            ResponsiveRowArrangement.FILL_TRAILING,
-            ->
-                contentLeft() + availableWidth - trailingWidth
-            ResponsiveRowArrangement.PACKED,
-            ResponsiveRowArrangement.PACKED_CENTER,
-            ResponsiveRowArrangement.PACKED_END,
-            -> leadingX + leadingWidth + horizontalGap
+        val trailingX = if (arrangement == ResponsiveRowArrangement.SPACE_BETWEEN ||
+            arrangement == ResponsiveRowArrangement.FILL_TRAILING
+        ) {
+            contentLeft() + availableWidth - trailingWidth
+        } else {
+            leadingX + leadingWidth + horizontalGap
         }
 
         leading.setBounds(leadingX, leadingY, leadingWidth, leadingSize.height)
@@ -169,13 +163,7 @@ internal class ResponsiveRowPanel(
                 leadingX = contentLeft + (availableWidth - leadingWidth).coerceAtLeast(0)
                 trailingX = contentLeft + (availableWidth - trailingWidth).coerceAtLeast(0)
             }
-            ResponsiveRowArrangement.SPACE_BETWEEN -> {
-                leadingX = contentLeft
-                trailingX = contentLeft + actualIndent
-            }
-            ResponsiveRowArrangement.PACKED,
-            ResponsiveRowArrangement.FILL_TRAILING,
-            -> {
+            else -> {
                 leadingX = contentLeft
                 trailingX = contentLeft + actualIndent
             }
@@ -214,13 +202,10 @@ internal class ResponsiveRowPanel(
     }
 
     private fun trailingWidth(availableWidth: Int): Int {
-        val preferredWidth = when (arrangement) {
-            ResponsiveRowArrangement.FILL_TRAILING -> availableWidth
-            ResponsiveRowArrangement.PACKED,
-            ResponsiveRowArrangement.PACKED_CENTER,
-            ResponsiveRowArrangement.PACKED_END,
-            ResponsiveRowArrangement.SPACE_BETWEEN,
-            -> trailing.preferredSize.width
+        val preferredWidth = if (arrangement == ResponsiveRowArrangement.FILL_TRAILING) {
+            availableWidth
+        } else {
+            trailing.preferredSize.width
         }
         return minOf(preferredWidth, maximumTrailingWidth ?: preferredWidth, availableWidth)
             .coerceAtLeast(0)
@@ -243,17 +228,14 @@ internal class ResponsiveRowPanel(
             trailingSize.width,
             maximumTrailingWidth ?: trailingSize.width,
         )
-        val contentWidth: Int
-        val contentHeight: Int
-        if (stacked) {
-            // Keep requesting the width needed to return to one row. Nested
-            // responsive rows otherwise remain permanently stacked because
-            // their parent sees only the narrower stacked footprint.
-            contentWidth = horizontalLeadingWidth() + horizontalGap + trailingWidth
-            contentHeight = leadingSize.height + verticalGap + trailingSize.height
+        // Keep requesting the width needed to return to one row. Nested responsive
+        // rows otherwise remain permanently stacked because their parent sees only
+        // the narrower stacked footprint.
+        val contentWidth = horizontalLeadingWidth() + horizontalGap + trailingWidth
+        val contentHeight = if (stacked) {
+            leadingSize.height + verticalGap + trailingSize.height
         } else {
-            contentWidth = horizontalLeadingWidth() + horizontalGap + trailingWidth
-            contentHeight = maxOf(leadingSize.height, trailingSize.height)
+            maxOf(leadingSize.height, trailingSize.height)
         }
         return Dimension(
             insets.left + contentWidth + insets.right,
